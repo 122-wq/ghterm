@@ -1,0 +1,3662 @@
+From 692dd41f2c7b185ad26c8143f40e45d50831708f Mon Sep 17 00:00:00 2001
+From: 122-wq <chinabinoculars@gmail.com>
+Date: Thu, 20 Aug 2026 08:56:11 +0000
+Subject: [PATCH] files: add a photo editor to the editor tab
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Raster images already open in the editor tab as a read-only preview.
+This adds an editing mode next to it: the tab grows a View | Edit switch
+for images, the file tree gets an "Edit Image…" entry, and the palette a
+"Photo: Edit Image…" picker over every image in the workspace. Nothing
+changes for anyone who does not switch to Edit.
+
+Four tools in a sidebar:
+
+- Crop — draw a rectangle anywhere on the picture or drag its eight
+  handles, free-form or locked to 1:1 / 4:3 / 3:2 / 16:9 / original, with
+  exact width and height fields, thirds guides and arrow-key nudging.
+- Rotate — any angle, not only quarter turns: a -180…180 slider at 0.1
+  steps, a typed value, ±0.1 and ±1 buttons, ±90 quick turns, mirroring
+  on both axes, and a trim that crops to the largest rectangle free of
+  the empty corners a tilt leaves behind.
+- Resize — pixel width and height with an aspect lock, percentage
+  scaling, presets and fit-longest-side. Downscaling runs in halving
+  steps so large reductions stay smooth.
+- Color — exposure, brightness, contrast, saturation, vibrance,
+  temperature, tint, hue, gamma, sharpen, plus black & white and invert.
+
+Every edit is undoable with the usual shortcut; a whole slider drag or
+crop gesture is a single step.
+
+Preview and export share one render pipeline (mirror -> rotate -> crop ->
+resize -> colour), so the saved file matches the screen. The preview runs
+on a downscaled copy of the source and only falls back to the full
+resolution when the zoom level needs those pixels; the export always uses
+the original.
+
+Saving overwrites the image after one confirmation per tab, or writes
+name-edited.ext beside it. Format can stay as the original or switch to
+PNG / JPEG / WebP with a quality slider; JPEG gets a white matte where a
+rotation left transparency. Since muxy.files.write is UTF-8 only, the
+bytes go out as base64 chunks that one fixed shell command reassembles —
+fixed because Muxy remembers exec consent per exact command string, so
+the user is asked once rather than per save. No new permissions:
+files:write and commands:exec are already declared.
+
+Geometry and tone maths are pure and unit-tested (21 new tests, 51 in
+total). The render pipeline and the editor UI were exercised in headless
+Chromium: mirroring, 90 and 30 degree rotation (bounds and transparent
+corners), crop, resize and the colour passes produce the expected pixels;
+a crop drag, Enter to apply, per-degree rotation, undo/redo and the
+base64 write path all behave.
+---
+ extensions/files/CLAUDE.md                    |    6 +
+ extensions/files/README.md                    |   39 +
+ extensions/files/package.json                 |   17 +-
+ .../files/scripts/copy-build-assets.mjs       |    1 +
+ extensions/files/scripts/edit-image.js        |  107 ++
+ extensions/files/src/editor/editor.js         |  102 +-
+ extensions/files/src/lib/files.js             |   18 +
+ extensions/files/src/lib/image-write.js       |   78 ++
+ extensions/files/src/lib/languages.js         |   25 +
+ extensions/files/src/lib/photo-math.js        |  233 ++++
+ extensions/files/src/panel/files-panel.js     |    6 +
+ extensions/files/src/photo/adjust.js          |  100 ++
+ extensions/files/src/photo/controls.js        |  204 ++++
+ extensions/files/src/photo/crop-overlay.js    |  267 +++++
+ extensions/files/src/photo/icons.js           |  107 ++
+ extensions/files/src/photo/photo-editor.js    | 1065 +++++++++++++++++
+ extensions/files/src/photo/pipeline.js        |  141 +++
+ extensions/files/src/photo/state.js           |   75 ++
+ extensions/files/src/styles.css               |  485 ++++++++
+ extensions/files/tests/photo-math.test.mjs    |  131 ++
+ extensions/files/tests/photo-state.test.mjs   |   58 +
+ 21 files changed, 3258 insertions(+), 7 deletions(-)
+ create mode 100644 extensions/files/scripts/edit-image.js
+ create mode 100644 extensions/files/src/lib/image-write.js
+ create mode 100644 extensions/files/src/lib/photo-math.js
+ create mode 100644 extensions/files/src/photo/adjust.js
+ create mode 100644 extensions/files/src/photo/controls.js
+ create mode 100644 extensions/files/src/photo/crop-overlay.js
+ create mode 100644 extensions/files/src/photo/icons.js
+ create mode 100644 extensions/files/src/photo/photo-editor.js
+ create mode 100644 extensions/files/src/photo/pipeline.js
+ create mode 100644 extensions/files/src/photo/state.js
+ create mode 100644 extensions/files/tests/photo-math.test.mjs
+ create mode 100644 extensions/files/tests/photo-state.test.mjs
+
+diff --git a/extensions/files/CLAUDE.md b/extensions/files/CLAUDE.md
+index 4f166ae..04b8641 100644
+--- a/extensions/files/CLAUDE.md
++++ b/extensions/files/CLAUDE.md
+@@ -10,6 +10,12 @@ Muxy extension scaffolded from a starter kit. This is an npm + Vite project.
+ - `vite.config.js` — builds to `dist/`, the directory Muxy installs.
+ - `panel/` + `src/` — vanilla JavaScript source for the files panel and
+   editor tab.
++- `src/photo/` — the photo editor mounted by the editor tab: `state.js`,
++  `pipeline.js` (mirror → rotate → crop → resize → colour, shared by preview
++  and export), `adjust.js`, `crop-overlay.js`, `controls.js`,
++  `photo-editor.js`. Pure geometry/tone maths lives in `src/lib/photo-math.js`
++  and is unit-tested under `tests/`; binary output goes through
++  `src/lib/image-write.js`.
+ 
+ Add a `"background"` script (e.g. `background.js`) under the `muxy` key
+ only if the extension needs to receive pushed workspace events or run
+diff --git a/extensions/files/README.md b/extensions/files/README.md
+index 47322f5..09f88b6 100644
+--- a/extensions/files/README.md
++++ b/extensions/files/README.md
+@@ -11,6 +11,45 @@ The panel entrypoint is `src/main.js`; the editor tab entrypoint is `src/editor/
+ 
+ Select Files under Muxy Settings → Projects → Open Files With to route terminal file links into the editor tab.
+ 
++## Photo editor
++
++Open any raster image (`png`, `jpg`, `webp`, `gif`, `bmp`, `avif`) from the file
++tree and switch the tab from **View** to **Edit** — or right-click the file and
++pick **Edit Image…**, or run **Photo: Edit Image…** from the command palette.
++
++| Tool | What it does |
++| --- | --- |
++| **Crop** | Drag a rectangle anywhere on the picture or pull the eight handles. Free-form or locked to 1:1, 4:3, 3:2, 16:9 or the original ratio, with a portrait/landscape swap. Exact width/height fields, rule-of-thirds guides, arrow-key nudging. `Enter` (or a double-click, or **Apply crop**) previews the result. |
++| **Rotate** | Any angle, not just quarter turns — a −180°…180° slider at 0.1° steps, a typed value, ±0.1°/±1° buttons and 90° quick turns. Mirror horizontally or vertically. *Trim edges* crops to the largest rectangle that has no empty corners after a tilt. |
++| **Resize** | Width/height in pixels with an aspect lock, percentage scaling, 25/50/75/100 % presets and "fit longest side to 512/1024/1920/2560". Downscaling runs in halving steps so big reductions stay smooth. |
++| **Color** | Exposure, brightness, contrast, saturation, vibrance, temperature, tint, hue, gamma and sharpen, plus black & white and invert. Click a slider's label to reset it. |
++
++Every edit is undoable — `⌘Z` / `⇧⌘Z`, or the arrows in the sidebar footer. A
++whole slider drag counts as one step.
++
++Save writes back over the original (after one confirmation) or, with **Save a
++copy**, next to it as `name-edited.png`. The export format can stay as the
++original or be switched to PNG / JPEG / WebP with a quality slider.
++
++Preview and export share one render pipeline (`src/photo/pipeline.js`), so what
++is on screen is what lands on disk: the preview runs on a downscaled copy of the
++source, the export always on the full resolution one.
++
++| Key | Action |
++| --- | --- |
++| `C` / `R` / `S` / `A` | Crop / Rotate / Resize / Color tool |
++| `Enter` | Apply the crop |
++| `[` / `]` | Rotate by one degree |
++| `H` / `V` | Mirror horizontally / vertically |
++| `+` / `-` / `0` | Zoom in / out / fit |
++| `⌘Z` / `⇧⌘Z` | Undo / redo |
++| `⌘S` | Save |
++
++`muxy.files.write` is UTF-8 only, so the encoded bytes are handed over as base64
++chunks that one fixed shell command reassembles (`src/lib/image-write.js`). Muxy
++remembers exec consent per exact command string, so the prompt appears once.
++This uses `files:write` and `commands:exec`, both already declared.
++
+ ## Keyboard navigation
+ 
+ The file tree is fully operable from the keyboard. Focus lands in the tree
+diff --git a/extensions/files/package.json b/extensions/files/package.json
+index b41a7fa..2c974af 100644
+--- a/extensions/files/package.json
++++ b/extensions/files/package.json
+@@ -1,6 +1,6 @@
+ {
+   "name": "files",
+-  "version": "1.21.4",
++  "version": "1.22.0",
+   "scripts": {
+     "dev": "vite",
+     "build": "vite build && node scripts/copy-build-assets.mjs",
+@@ -63,7 +63,7 @@
+   },
+   "muxy": {
+     "$schema": "https://raw.githubusercontent.com/muxy-app/muxy/main/docs/extensions/schema/manifest.schema.json",
+-    "description": "File explorer for Muxy",
++    "description": "File explorer and photo editor for Muxy",
+     "permissions": [
+       "files:read",
+       "files:write",
+@@ -164,6 +164,15 @@
+         "title": "Files: Toggle Icon Theme",
+         "subtitle": "Switch the file tree between stroke and colored icons"
+       },
++      {
++        "id": "files-edit-image",
++        "title": "Photo: Edit Image…",
++        "subtitle": "Pick an image and open it in the photo editor",
++        "action": {
++          "kind": "runScript",
++          "script": "scripts/edit-image.js"
++        }
++      },
+       {
+         "id": "files-find-in-files",
+         "title": "Files: Find in Files…",
+@@ -191,7 +200,9 @@
+       "repository": "https://github.com/muxy-app/extensions",
+       "categories": [
+         "files",
+-        "explorer"
++        "explorer",
++        "images",
++        "editor"
+       ],
+       "icon": "icon.svg",
+       "screenshots": [
+diff --git a/extensions/files/scripts/copy-build-assets.mjs b/extensions/files/scripts/copy-build-assets.mjs
+index e402d9e..7e57795 100644
+--- a/extensions/files/scripts/copy-build-assets.mjs
++++ b/extensions/files/scripts/copy-build-assets.mjs
+@@ -7,6 +7,7 @@ const scripts = resolve(dist, "scripts");
+ mkdirSync(scripts, { recursive: true });
+ copyFileSync("package.json", resolve(dist, "package.json"));
+ copyFileSync("scripts/quick-open.js", resolve(scripts, "quick-open.js"));
++copyFileSync("scripts/edit-image.js", resolve(scripts, "edit-image.js"));
+ 
+ // find-in-files is split across scripts/find-in-files/, and runScript entries are
+ // loaded as a single plain script, so this one is bundled rather than copied.
+diff --git a/extensions/files/scripts/edit-image.js b/extensions/files/scripts/edit-image.js
+new file mode 100644
+index 0000000..9f01bfa
+--- /dev/null
++++ b/extensions/files/scripts/edit-image.js
+@@ -0,0 +1,107 @@
++// Palette command: pick an image anywhere in the workspace and open it straight
++// in the photo editor. Mirrors scripts/quick-open.js, filtered to raster images.
++const SKIP_DIRS = [".git", "node_modules", ".svn", ".hg"];
++const IMAGE_EXT = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".avif", ".apng"];
++const MAX_FILES = 20000;
++const ENUM_TIMEOUT_SECS = 1;
++const INITIAL_LIMIT = 500;
++const MAX_RESULTS = 200;
++
++function basename(path) {
++  const idx = path.lastIndexOf("/");
++  return idx === -1 ? path : path.slice(idx + 1);
++}
++
++function is_image(path) {
++  const name = path.toLowerCase();
++  for (const ext of IMAGE_EXT) {
++    if (name.endsWith(ext)) return true;
++  }
++  return false;
++}
++
++function to_item(rel) {
++  return { id: rel, title: basename(rel), subtitle: rel };
++}
++
++const TIMEOUT_PERL =
++  '$SIG{ALRM}=sub{kill "KILL",-$p if $p;exit};' +
++  "$p=fork();if(!$p){setpgrp(0,0);exec @ARGV or exit}" +
++  `alarm ${ENUM_TIMEOUT_SECS};waitpid($p,0);`;
++
++function timed_lines(argv, sep) {
++  let out = "";
++  try {
++    const result = muxy.exec(["perl", "-e", TIMEOUT_PERL, "--", ...argv]);
++    out = (result && result.stdout) || "";
++  } catch {
++    return null;
++  }
++  if (!out) return null;
++  const files = [];
++  for (const rel of out.split(sep)) {
++    const path = rel.replace(/^\.\//, "").replace(/\/+$/, "");
++    if (path && is_image(path)) files.push(path);
++    if (files.length >= MAX_FILES) break;
++  }
++  return files.length ? files : null;
++}
++
++function git_images() {
++  return timed_lines(["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"], "\0");
++}
++
++function find_images() {
++  const argv = ["find", ".", "-type", "f"];
++  for (const dir of SKIP_DIRS) {
++    argv.push("-not", "-path", `*/${dir}/*`);
++  }
++  return timed_lines(argv, "\n") || [];
++}
++
++let index = null;
++function images() {
++  if (index === null) index = git_images() || find_images();
++  return index;
++}
++
++function search(query) {
++  const needle = query.toLowerCase();
++  const matches = [];
++  for (const rel of images()) {
++    const idx = rel.toLowerCase().indexOf(needle);
++    if (idx >= 0) matches.push({ rel, score: idx });
++  }
++  matches.sort((a, b) => a.score - b.score || a.rel.length - b.rel.length);
++  return matches.slice(0, MAX_RESULTS).map((match) => to_item(match.rel));
++}
++
++muxy.modal.open({
++  placeholder: "Edit image…",
++  emptyLabel: "No images in this workspace",
++  noMatchLabel: "No matching images",
++  items(emit) {
++    emit(images().slice(0, INITIAL_LIMIT).map(to_item));
++  },
++  onQuery(query) {
++    if (!query) return images().slice(0, INITIAL_LIMIT).map(to_item);
++    return search(query);
++  },
++  onSelect(choice) {
++    if (!choice) return;
++    const extId = (typeof muxy !== "undefined" && muxy.extensionID) || "files";
++    try {
++      muxy.tabs.open({
++        kind: "extensionWebView",
++        extension: {
++          id: extId,
++          tabType: "code-editor",
++          singleton: false,
++          data: { filePath: choice.id, replaceable: false, photo: true },
++        },
++      });
++    } catch (err) {
++      console.error("[edit-image] tabs.open failed: " + String((err && err.message) || err));
++    }
++  },
++});
+diff --git a/extensions/files/src/editor/editor.js b/extensions/files/src/editor/editor.js
+index ee67bb3..4ba8983 100644
+--- a/extensions/files/src/editor/editor.js
++++ b/extensions/files/src/editor/editor.js
+@@ -1,9 +1,10 @@
+ import { basename, error_message, open_externally, reveal_in_finder, same_file, try_action } from "@/lib/files";
+-import { is_html, is_image, is_markdown, is_pdf, is_svg } from "@/lib/languages";
++import { is_editable_image, is_html, is_image, is_markdown, is_pdf, is_svg } from "@/lib/languages";
+ import { icon_for } from "@/lib/file-icon";
+ import { CodeEditor } from "@/editor/code-editor";
+ import { MarkdownEditor } from "@/editor/markdown-editor";
+ import { ImageViewer } from "@/editor/image-viewer";
++import { PhotoEditor } from "@/photo/photo-editor";
+ import { PdfViewer } from "@/editor/pdf-viewer";
+ import { HtmlViewer } from "@/editor/html-viewer";
+ import { SettingsSheet } from "@/editor/settings-sheet";
+@@ -50,6 +51,7 @@ export class EditorApp {
+     this.showToc = read_pref(TOC_PREF_KEY, "0") === "1";
+     this.svgView = false;
+     this.htmlView = false;
++    this.photoMode = false;
+     this.config = load_editor_config();
+     this.editorStateId = create_editor_state_id();
+     this.disposers = [];
+@@ -221,6 +223,15 @@ export class EditorApp {
+     return this.filePath ? is_svg(this.filePath) : false;
+   }
+ 
++  // Raster images the photo editor can decode, crop and write back.
++  isEditableImage() {
++    return this.filePath ? is_editable_image(this.filePath) : false;
++  }
++
++  isPhotoEditing() {
++    return this.photoMode && this.isEditableImage();
++  }
++
+   isHtml() {
+     return this.filePath ? is_html(this.filePath) : false;
+   }
+@@ -257,6 +268,7 @@ export class EditorApp {
+     this.mdMode = "preview";
+     this.svgView = false;
+     this.htmlView = false;
++    this.photoMode = this.data.photo === true && this.isEditableImage();
+     this.setDirty(false);
+     this.render();
+ 
+@@ -334,6 +346,9 @@ export class EditorApp {
+     if (this.conflictPending) return;
+ 
+     if (this.isBinaryViewer()) {
++      // Our own save fires file.changed; the photo editor already holds the
++      // saved bytes, and a re-mount would drop unsaved edits on the floor.
++      if (this.isPhotoEditing() && (this.dirty || this.child?.suppressReload?.())) return;
+       // Re-mount binary viewers so they re-fetch the changed bytes.
+       this.bodyKey = null;
+       this.render();
+@@ -471,6 +486,14 @@ export class EditorApp {
+ 
+   async save(deliberate = true) {
+     if (!this.filePath || !this.child || this.saving) return false;
++    if (this.isPhotoEditing()) {
++      this.saving = true;
++      this.updateTopbar();
++      const saved = await this.child.save();
++      this.saving = false;
++      this.updateTopbar();
++      return saved;
++    }
+     if (typeof this.child.getValue !== "function") return false;
+     this.cancelAutoSave();
+     const next = this.child.getValue();
+@@ -498,7 +521,8 @@ export class EditorApp {
+   }
+ 
+   async confirmClose() {
+-    if (!this.dirty || !this.filePath || this.isBinaryViewer()) return false;
++    if (!this.dirty || !this.filePath) return false;
++    if (this.isBinaryViewer() && !this.isPhotoEditing()) return false;
+     this.cancelAutoSave();
+     const name = basename(this.filePath);
+     const choice = await muxy.dialog.confirm({
+@@ -525,6 +549,8 @@ export class EditorApp {
+   }
+ 
+   async discardChanges() {
++    // Photo edits are never auto-saved, so discarding is just dropping them.
++    if (this.isPhotoEditing()) return false;
+     if (this.baseline === null) return false;
+     let onDisk;
+     try {
+@@ -565,6 +591,33 @@ export class EditorApp {
+     this.updateTopbar();
+   }
+ 
++  setPhotoMode(enabled) {
++    if (this.photoMode === enabled) return;
++    if (!enabled && this.dirty) {
++      void this.confirmLeavePhoto();
++      return;
++    }
++    this.photoMode = enabled;
++    this.bodyKey = null;
++    this.render();
++  }
++
++  async confirmLeavePhoto() {
++    const choice = await muxy.dialog.confirm({
++      title: "Discard edits",
++      message: `${basename(this.filePath)} has unsaved edits. Leave the editor and discard them?`,
++      buttons: ["Discard", "Keep Editing"],
++      default: "Keep Editing",
++      cancel: "Keep Editing",
++      style: "warning",
++    });
++    if (choice !== "Discard") return;
++    this.photoMode = false;
++    this.setDirty(false);
++    this.bodyKey = null;
++    this.render();
++  }
++
+   setSvgView(view) {
+     if (this.svgView === view) return;
+     if (this.child?.getValue) this.content = this.child.getValue();
+@@ -638,6 +691,37 @@ export class EditorApp {
+     if (this.dirty) title.appendChild(h("span", { class: "editor-dirty", "aria-label": "Unsaved" }));
+ 
+     const actions = h("div", { class: "toolbar-actions" });
++    if (image && this.isEditableImage()) {
++      actions.appendChild(
++        h(
++          "div",
++          { class: "segmented topbar-segmented", role: "tablist" },
++          h(
++            "button",
++            {
++              type: "button",
++              role: "tab",
++              "aria-selected": !this.photoMode,
++              class: cls("segment", !this.photoMode && "segment-active"),
++              onClick: () => this.setPhotoMode(false),
++            },
++            "View",
++          ),
++          h(
++            "button",
++            {
++              type: "button",
++              role: "tab",
++              "aria-selected": this.photoMode,
++              class: cls("segment", this.photoMode && "segment-active"),
++              onClick: () => this.setPhotoMode(true),
++            },
++            "Edit",
++          ),
++        ),
++      );
++      actions.appendChild(h("span", { class: "toolbar-divider" }));
++    }
+     if (svg) {
+       actions.appendChild(
+         h(
+@@ -748,7 +832,7 @@ export class EditorApp {
+       actions.appendChild(h("span", { class: "toolbar-divider" }));
+     }
+ 
+-    if (!binaryViewer) {
++    if (!binaryViewer || this.isPhotoEditing()) {
+       actions.append(
+         h(
+           "button",
+@@ -832,12 +916,14 @@ export class EditorApp {
+     }
+ 
+     const image = this.isImage();
++    const photo = this.isPhotoEditing();
+     const pdf = this.isPdf();
+     const svgPreview = this.isSvg() && this.svgView;
+     const htmlPreview = this.isHtml() && this.htmlView;
+     const markdown = this.isMarkdown();
+     let key;
+-    if (image) key = `${this.filePath}:image`;
++    if (photo) key = `${this.filePath}:photo`;
++    else if (image) key = `${this.filePath}:image`;
+     else if (pdf) key = `${this.filePath}:pdf`;
+     else if (svgPreview) key = `${this.filePath}:svg-view`;
+     else if (htmlPreview) key = `${this.filePath}:html-view`;
+@@ -850,6 +936,14 @@ export class EditorApp {
+ 
+     this.destroyChild();
+     this.bodyKey = key;
++    if (photo) {
++      this.child = new PhotoEditor({
++        parent: this.body,
++        filePath: this.filePath,
++        onDirty: (dirty) => this.setDirty(dirty),
++      });
++      return;
++    }
+     if (image) {
+       this.child = new ImageViewer({ parent: this.body, filePath: this.filePath });
+       return;
+diff --git a/extensions/files/src/lib/files.js b/extensions/files/src/lib/files.js
+index 792029d..8213e33 100644
+--- a/extensions/files/src/lib/files.js
++++ b/extensions/files/src/lib/files.js
+@@ -132,6 +132,24 @@ export async function open_in_editor(rel, focusTabId = null) {
+   }
+ }
+ 
++// Same editor tab type, opened straight into photo-editing mode.
++export async function open_in_photo_editor(rel) {
++  try {
++    await muxy.tabs.open({
++      kind: "extensionWebView",
++      extension: {
++        id: muxy.extensionID,
++        tabType: "code-editor",
++        data: { filePath: rel, replaceable: false, photo: true },
++      },
++    });
++  } catch (err) {
++    await muxy
++      .toast({ title: "Edit image", body: error_message(err), variant: "error" })
++      .catch(() => undefined);
++  }
++}
++
+ export async function open_in_new_tab(rel) {
+   try {
+     await muxy.tabs.open({
+diff --git a/extensions/files/src/lib/image-write.js b/extensions/files/src/lib/image-write.js
+new file mode 100644
+index 0000000..3cf722b
+--- /dev/null
++++ b/extensions/files/src/lib/image-write.js
+@@ -0,0 +1,78 @@
++import { strip_slash } from "@/lib/files";
++
++// `muxy.files.write` is UTF-8 only, so binary output goes out as base64 chunks
++// that a single shell command reassembles. The command string is constant on
++// purpose: Muxy remembers exec consent per exact shell string, so the user is
++// asked once and never again.
++const TMP_DIR = ".muxy-photo-tmp";
++const CHUNK_SIZE = 1_500_000;
++
++const DECODE_COMMAND = [
++  "set -e",
++  'd=".muxy-photo-tmp"',
++  `trap 'rm -rf "$d"' EXIT`,
++  't=$(sed -n 1p "$d/dest")',
++  'n=$(sed -n 2p "$d/dest")',
++  'i=0',
++  ': > "$d/all"',
++  'while [ "$i" -lt "$n" ]; do',
++  '  cat "$d/$(printf \'part-%04d\' "$i")" >> "$d/all"',
++  '  i=$((i + 1))',
++  "done",
++  'base64 -d < "$d/all" > "$t" 2>/dev/null || base64 -D < "$d/all" > "$t"',
++].join("\n");
++
++export function base64_of(bytes) {
++  let binary = "";
++  const chunk = 0x8000;
++  for (let index = 0; index < bytes.length; index += chunk) {
++    binary += String.fromCharCode.apply(null, bytes.subarray(index, index + chunk));
++  }
++  return btoa(binary);
++}
++
++export async function blob_to_base64(blob) {
++  return base64_of(new Uint8Array(await blob.arrayBuffer()));
++}
++
++function part_name(index) {
++  return `${TMP_DIR}/part-${String(index).padStart(4, "0")}`;
++}
++
++/** Write raw bytes (as base64) to a workspace-relative path. */
++export async function write_binary_file(rel, base64) {
++  const target = strip_slash(rel);
++  if (!target) throw new Error("No destination path");
++
++  const parts = [];
++  for (let offset = 0; offset < base64.length; offset += CHUNK_SIZE) {
++    parts.push(base64.slice(offset, offset + CHUNK_SIZE));
++  }
++  if (parts.length === 0) parts.push("");
++
++  try {
++    await muxy.files.mkdir(TMP_DIR);
++  } catch {
++    // Already there from an interrupted save — the parts below overwrite it.
++  }
++
++  await muxy.files.write(`${TMP_DIR}/dest`, `${target}\n${parts.length}\n`);
++  for (let index = 0; index < parts.length; index += 1) {
++    await muxy.files.write(part_name(index), parts[index]);
++  }
++
++  const result = await muxy.exec({ shell: DECODE_COMMAND });
++  if (result.exitCode !== 0) {
++    throw new Error(result.stderr?.trim() || "Could not write the image");
++  }
++  return target;
++}
++
++export async function path_exists(rel) {
++  try {
++    await muxy.files.stat(strip_slash(rel));
++    return true;
++  } catch {
++    return false;
++  }
++}
+diff --git a/extensions/files/src/lib/languages.js b/extensions/files/src/lib/languages.js
+index d76d364..ba95011 100644
+--- a/extensions/files/src/lib/languages.js
++++ b/extensions/files/src/lib/languages.js
+@@ -28,6 +28,31 @@ export function image_mime(path) {
+   return IMAGE_MIME[extname(path)] ?? "application/octet-stream";
+ }
+ 
++// Formats the photo editor can decode into a canvas. `.ico` is skipped: it is a
++// container, and re-encoding one loses its other sizes.
++const EDITABLE_IMAGE_EXT = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".avif", ".apng"]);
++
++// Formats a canvas can encode back out. Anything else is saved as PNG.
++const ENCODABLE_MIME = new Set(["image/png", "image/jpeg", "image/webp"]);
++
++export function is_editable_image(path) {
++  return EDITABLE_IMAGE_EXT.has(extname(path));
++}
++
++export function is_encodable_image(path) {
++  return ENCODABLE_MIME.has(image_mime(path));
++}
++
++export function is_lossy_mime(mime) {
++  return mime === "image/jpeg" || mime === "image/webp";
++}
++
++export function ext_for_mime(mime) {
++  if (mime === "image/jpeg") return ".jpg";
++  if (mime === "image/webp") return ".webp";
++  return ".png";
++}
++
+ export function is_svg(path) {
+   return extname(path) === ".svg";
+ }
+diff --git a/extensions/files/src/lib/photo-math.js b/extensions/files/src/lib/photo-math.js
+new file mode 100644
+index 0000000..0818872
+--- /dev/null
++++ b/extensions/files/src/lib/photo-math.js
+@@ -0,0 +1,233 @@
++// Pure geometry/tone helpers for the photo editor. Kept free of DOM and canvas
++// APIs so the transforms can be unit-tested with `node --test`.
++
++export const DEG = Math.PI / 180;
++
++export function clamp(value, min, max) {
++  if (Number.isNaN(value)) return min;
++  return value < min ? min : value > max ? max : value;
++}
++
++export function round_to(value, step) {
++  return Math.round(value / step) * step;
++}
++
++// Wrap to (-180, 180] so 270 and -90 describe the same rotation.
++export function normalize_angle(deg) {
++  if (!Number.isFinite(deg)) return 0;
++  let angle = deg % 360;
++  if (angle > 180) angle -= 360;
++  if (angle <= -180) angle += 360;
++  // -0 reads badly in the numeric field.
++  return angle === 0 ? 0 : angle;
++}
++
++// Bounding box of a w x h rectangle rotated by `deg` around its centre.
++export function rotated_size(width, height, deg) {
++  const rad = normalize_angle(deg) * DEG;
++  const sin = Math.abs(Math.sin(rad));
++  const cos = Math.abs(Math.cos(rad));
++  return {
++    width: width * cos + height * sin,
++    height: width * sin + height * cos,
++  };
++}
++
++// Largest axis-aligned rectangle that stays fully inside a w x h rectangle
++// rotated by `deg` — the classic "rotated rect with max area" solution. Used by
++// the straighten tool to trim the transparent wedges away in one click.
++export function inscribed_size(width, height, deg) {
++  if (width <= 0 || height <= 0) return { width: 0, height: 0 };
++  const rad = normalize_angle(deg) * DEG;
++  const sin = Math.abs(Math.sin(rad));
++  const cos = Math.abs(Math.cos(rad));
++  if (sin < 1e-9 || cos < 1e-9) {
++    return sin < 1e-9 ? { width, height } : { width: height, height: width };
++  }
++
++  const widthIsLonger = width >= height;
++  const long = widthIsLonger ? width : height;
++  const short = widthIsLonger ? height : width;
++
++  if (short <= 2 * sin * cos * long || Math.abs(sin - cos) < 1e-9) {
++    const half = 0.5 * short;
++    return widthIsLonger
++      ? { width: half / sin, height: half / cos }
++      : { width: half / cos, height: half / sin };
++  }
++
++  const cos2 = cos * cos - sin * sin;
++  return {
++    width: (width * cos - height * sin) / cos2,
++    height: (height * cos - width * sin) / cos2,
++  };
++}
++
++export function rect_center(rect) {
++  return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
++}
++
++export function centered_rect(bounds, width, height) {
++  return {
++    x: (bounds.width - width) / 2,
++    y: (bounds.height - height) / 2,
++    width,
++    height,
++  };
++}
++
++// Keep a crop rectangle inside the image bounds without changing its size when
++// a simple translation is enough.
++export function clamp_rect(rect, bounds, minSize = 1) {
++  const width = clamp(rect.width, minSize, bounds.width);
++  const height = clamp(rect.height, minSize, bounds.height);
++  return {
++    x: clamp(rect.x, 0, bounds.width - width),
++    y: clamp(rect.y, 0, bounds.height - height),
++    width,
++    height,
++  };
++}
++
++// Shrink `rect` to `aspect` (width / height) around the given anchor, staying
++// inside `bounds`. `null` aspect means free-form.
++export function fit_aspect(rect, aspect, bounds, anchor = "center") {
++  if (!aspect || aspect <= 0) return clamp_rect(rect, bounds);
++  let width = rect.width;
++  let height = width / aspect;
++  if (height > rect.height) {
++    height = rect.height;
++    width = height * aspect;
++  }
++  if (width > bounds.width) {
++    width = bounds.width;
++    height = width / aspect;
++  }
++  if (height > bounds.height) {
++    height = bounds.height;
++    width = height * aspect;
++  }
++
++  let x = rect.x;
++  let y = rect.y;
++  if (anchor === "center") {
++    const center = rect_center(rect);
++    x = center.x - width / 2;
++    y = center.y - height / 2;
++  }
++  return clamp_rect({ x, y, width, height }, bounds);
++}
++
++// Resize maths for the Resize tool: whichever field the user typed wins, the
++// other follows when the aspect lock is on.
++export function resize_dims({ width, height, sourceWidth, sourceHeight, lock, edited }) {
++  const aspect = sourceWidth / sourceHeight;
++  let nextWidth = Math.round(clamp(width, 1, 100000));
++  let nextHeight = Math.round(clamp(height, 1, 100000));
++  if (lock) {
++    if (edited === "width") nextHeight = Math.max(1, Math.round(nextWidth / aspect));
++    else if (edited === "height") nextWidth = Math.max(1, Math.round(nextHeight * aspect));
++  }
++  return { width: nextWidth, height: nextHeight };
++}
++
++export function scale_dims(sourceWidth, sourceHeight, percent) {
++  const factor = clamp(percent, 1, 1000) / 100;
++  return {
++    width: Math.max(1, Math.round(sourceWidth * factor)),
++    height: Math.max(1, Math.round(sourceHeight * factor)),
++  };
++}
++
++export function fit_scale(sourceWidth, sourceHeight, boxWidth, boxHeight) {
++  if (sourceWidth <= 0 || sourceHeight <= 0) return 1;
++  return Math.min(boxWidth / sourceWidth, boxHeight / sourceHeight);
++}
++
++// 0-255 tone curve applied per channel before the saturation/hue pass.
++// Order mirrors a photo pipeline: exposure -> white balance -> brightness ->
++// contrast -> gamma.
++export function build_tone_luts(adjust) {
++  const exposure = clamp(adjust.exposure ?? 0, -100, 100) / 50; // +/- 2 stops
++  const gain = Math.pow(2, exposure);
++  const brightness = (clamp(adjust.brightness ?? 0, -100, 100) / 100) * 96;
++  const contrast = clamp(adjust.contrast ?? 0, -100, 100);
++  const contrastFactor = (259 * (contrast + 255)) / (255 * (259 - contrast));
++  const gamma = clamp(adjust.gamma ?? 1, 0.2, 3);
++  const temperature = (clamp(adjust.temperature ?? 0, -100, 100) / 100) * 40;
++  const tint = (clamp(adjust.tint ?? 0, -100, 100) / 100) * 30;
++
++  const offsets = [temperature + tint * 0.3, -tint, -temperature + tint * 0.3];
++  const luts = [new Uint8ClampedArray(256), new Uint8ClampedArray(256), new Uint8ClampedArray(256)];
++
++  for (let channel = 0; channel < 3; channel += 1) {
++    const lut = luts[channel];
++    const offset = offsets[channel];
++    for (let value = 0; value < 256; value += 1) {
++      let v = value * gain + offset + brightness;
++      v = contrastFactor * (v - 128) + 128;
++      if (gamma !== 1) {
++        const normalized = clamp(v, 0, 255) / 255;
++        v = Math.pow(normalized, 1 / gamma) * 255;
++      }
++      lut[value] = v;
++    }
++  }
++
++  return { r: luts[0], g: luts[1], b: luts[2] };
++}
++
++export const LUMA = { r: 0.2126, g: 0.7152, b: 0.0722 };
++
++export function luminance(r, g, b) {
++  return LUMA.r * r + LUMA.g * g + LUMA.b * b;
++}
++
++// Hue rotation matrix (same construction the SVG feColorMatrix hueRotate uses).
++export function hue_matrix(deg) {
++  const rad = (deg % 360) * DEG;
++  const cos = Math.cos(rad);
++  const sin = Math.sin(rad);
++  return [
++    LUMA.r + cos * (1 - LUMA.r) - sin * LUMA.r,
++    LUMA.g - cos * LUMA.g - sin * LUMA.g,
++    LUMA.b - cos * LUMA.b + sin * (1 - LUMA.b),
++
++    LUMA.r - cos * LUMA.r + sin * 0.143,
++    LUMA.g + cos * (1 - LUMA.g) + sin * 0.14,
++    LUMA.b - cos * LUMA.b - sin * 0.283,
++
++    LUMA.r - cos * LUMA.r - sin * (1 - LUMA.r),
++    LUMA.g - cos * LUMA.g + sin * LUMA.g,
++    LUMA.b + cos * (1 - LUMA.b) + sin * LUMA.b,
++  ];
++}
++
++export function extname_of(path) {
++  const name = String(path ?? "").split("/").pop() ?? "";
++  const dot = name.lastIndexOf(".");
++  return dot <= 0 ? "" : name.slice(dot).toLowerCase();
++}
++
++// "photos/cat.png" + "png" -> "photos/cat-edited.png" (with -2, -3 … when the
++// caller reports the candidate as taken).
++export function copy_path_candidate(rel, ext, attempt = 1) {
++  const clean = String(rel ?? "").replace(/\/+$/, "");
++  const slash = clean.lastIndexOf("/");
++  const dir = slash === -1 ? "" : clean.slice(0, slash + 1);
++  const name = slash === -1 ? clean : clean.slice(slash + 1);
++  const dot = name.lastIndexOf(".");
++  const stem = dot <= 0 ? name : name.slice(0, dot);
++  const suffix = attempt <= 1 ? "-edited" : `-edited-${attempt}`;
++  return `${dir}${stem}${suffix}${ext}`;
++}
++
++export function replace_ext(rel, ext) {
++  const clean = String(rel ?? "").replace(/\/+$/, "");
++  const slash = clean.lastIndexOf("/");
++  const name = slash === -1 ? clean : clean.slice(slash + 1);
++  const dot = name.lastIndexOf(".");
++  const stem = dot <= 0 ? name : name.slice(0, dot);
++  const dir = slash === -1 ? "" : clean.slice(0, slash + 1);
++  return `${dir}${stem}${ext}`;
++}
+diff --git a/extensions/files/src/panel/files-panel.js b/extensions/files/src/panel/files-panel.js
+index 9f89321..ecd85a6 100644
+--- a/extensions/files/src/panel/files-panel.js
++++ b/extensions/files/src/panel/files-panel.js
+@@ -6,11 +6,13 @@ import {
+   entry_to_rel,
+   open_externally,
+   open_in_editor,
++  open_in_photo_editor,
+   parent_dir,
+   reveal_in_finder,
+   reveal_paths,
+   strip_slash,
+ } from "@/lib/files";
++import { is_editable_image } from "@/lib/languages";
+ import {
+   create_file,
+   create_folder,
+@@ -138,6 +140,9 @@ function context_menu_actions(item, ops, selection) {
+   ];
+ 
+   if (path !== "") {
++    if (item.kind !== "directory" && is_editable_image(path)) {
++      actions.push({ label: "Edit Image…", run: () => void ops.editImage(path) });
++    }
+     actions.push(
+       { label: "Rename", run: () => ops.rename(path) },
+       { label: "Duplicate", run: () => void ops.duplicate(path) },
+@@ -218,6 +223,7 @@ export class FilesPanelApp {
+       copyPath: (rel) => copy_path(rel),
+       copyPaths: (rels) => this.copyPaths(rels),
+       openInEditor: (rel) => this.openFile(rel),
++      editImage: (rel) => open_in_photo_editor(rel),
+       refresh: () => this.loadRoot(),
+     };
+   }
+diff --git a/extensions/files/src/photo/adjust.js b/extensions/files/src/photo/adjust.js
+new file mode 100644
+index 0000000..2194d6e
+--- /dev/null
++++ b/extensions/files/src/photo/adjust.js
+@@ -0,0 +1,100 @@
++import { build_tone_luts, clamp, hue_matrix, luminance } from "@/lib/photo-math";
++import { adjust_is_neutral } from "@/photo/state";
++
++// One pass over the pixels: tone LUT -> saturation/vibrance -> hue -> mono /
++// invert. Preview and export run the exact same code, so what the user sees is
++// what lands on disk.
++export function apply_adjustments(imageData, adjust) {
++  if (adjust_is_neutral(adjust)) return imageData;
++
++  const data = imageData.data;
++  const { r: lutR, g: lutG, b: lutB } = build_tone_luts(adjust);
++  const saturation = 1 + clamp(adjust.saturation ?? 0, -100, 100) / 100;
++  const vibrance = clamp(adjust.vibrance ?? 0, -100, 100) / 100;
++  const hue = ((adjust.hue ?? 0) % 360 + 360) % 360;
++  const matrix = hue === 0 ? null : hue_matrix(hue);
++  const grayscale = adjust.grayscale === true;
++  const invert = adjust.invert === true;
++
++  for (let i = 0; i < data.length; i += 4) {
++    let r = lutR[data[i]];
++    let g = lutG[data[i + 1]];
++    let b = lutB[data[i + 2]];
++
++    if (matrix) {
++      const nr = matrix[0] * r + matrix[1] * g + matrix[2] * b;
++      const ng = matrix[3] * r + matrix[4] * g + matrix[5] * b;
++      const nb = matrix[6] * r + matrix[7] * g + matrix[8] * b;
++      r = nr;
++      g = ng;
++      b = nb;
++    }
++
++    if (vibrance !== 0) {
++      const max = Math.max(r, g, b);
++      const min = Math.min(r, g, b);
++      // Push flat pixels harder than already-saturated ones.
++      const amount = vibrance * (1 - (max - min) / 255);
++      const luma = luminance(r, g, b);
++      r = luma + (r - luma) * (1 + amount);
++      g = luma + (g - luma) * (1 + amount);
++      b = luma + (b - luma) * (1 + amount);
++    }
++
++    if (saturation !== 1) {
++      const luma = luminance(r, g, b);
++      r = luma + (r - luma) * saturation;
++      g = luma + (g - luma) * saturation;
++      b = luma + (b - luma) * saturation;
++    }
++
++    if (grayscale) {
++      const luma = luminance(r, g, b);
++      r = luma;
++      g = luma;
++      b = luma;
++    }
++
++    if (invert) {
++      r = 255 - r;
++      g = 255 - g;
++      b = 255 - b;
++    }
++
++    data[i] = r;
++    data[i + 1] = g;
++    data[i + 2] = b;
++  }
++
++  return imageData;
++}
++
++// Unsharp-style 3x3 convolution. Skipped at amount 0, which is the default.
++export function apply_sharpen(imageData, amount) {
++  const strength = clamp(amount ?? 0, 0, 100) / 100;
++  if (strength <= 0) return imageData;
++
++  const { width, height, data } = imageData;
++  if (width < 3 || height < 3) return imageData;
++  const source = new Uint8ClampedArray(data);
++  const center = 1 + 4 * strength;
++  const side = -strength;
++
++  for (let y = 1; y < height - 1; y += 1) {
++    for (let x = 1; x < width - 1; x += 1) {
++      const index = (y * width + x) * 4;
++      for (let channel = 0; channel < 3; channel += 1) {
++        const p = index + channel;
++        const value =
++          source[p] * center +
++          source[p - 4] * side +
++          source[p + 4] * side +
++          source[p - width * 4] * side +
++          source[p + width * 4] * side;
++        data[p] = value;
++      }
++    }
++  }
++
++  return imageData;
++}
+diff --git a/extensions/files/src/photo/controls.js b/extensions/files/src/photo/controls.js
+new file mode 100644
+index 0000000..f4c5473
+--- /dev/null
++++ b/extensions/files/src/photo/controls.js
+@@ -0,0 +1,204 @@
++import { cls, h } from "@/lib/dom";
++
++// Small control kit shared by the photo editor's sidebar. Everything sticks to
++// the Muxy sizing scale and theme variables.
++
++export function section(title, ...children) {
++  return h(
++    "section",
++    { class: "photo-section" },
++    title ? h("h2", { class: "photo-section-title" }, title) : null,
++    ...children,
++  );
++}
++
++export function row(...children) {
++  return h("div", { class: "photo-row" }, ...children);
++}
++
++export function tool_button(label, icon, onClick, opts = {}) {
++  return h(
++    "button",
++    {
++      type: "button",
++      class: cls(
++        "photo-button",
++        opts.active && "photo-button-active",
++        opts.wide && "photo-button-wide",
++        opts.primary && "photo-button-primary",
++      ),
++      title: opts.tooltip ?? label,
++      "aria-label": opts.tooltip ?? label,
++      "aria-pressed": opts.active === undefined ? null : String(Boolean(opts.active)),
++      disabled: opts.disabled === true,
++      onClick,
++    },
++    icon ?? null,
++    opts.iconOnly ? null : h("span", { class: "photo-button-label" }, label),
++  );
++}
++
++export function segmented(items, value, onSelect) {
++  return h(
++    "div",
++    { class: "photo-segmented", role: "tablist" },
++    items.map((item) =>
++      h(
++        "button",
++        {
++          type: "button",
++          role: "tab",
++          class: cls("photo-segment", item.value === value && "photo-segment-active"),
++          "aria-selected": String(item.value === value),
++          title: item.tooltip ?? item.label,
++          onClick: () => onSelect(item.value),
++        },
++        item.label,
++      ),
++    ),
++  );
++}
++
++/**
++ * Labelled slider with a live numeric field. Both stay in sync, the field
++ * accepts values typed to the same precision as the slider step, and a
++ * double-click on the label snaps back to the neutral value.
++ */
++export function slider({ label, value, min, max, step = 1, neutral = 0, suffix = "", onInput, onCommit, onBegin }) {
++  const range = h("input", {
++    type: "range",
++    class: "photo-slider",
++    min: String(min),
++    max: String(max),
++    step: String(step),
++    value: String(value),
++    "aria-label": label,
++  });
++  const number = h("input", {
++    type: "number",
++    class: "photo-number photo-number-compact",
++    min: String(min),
++    max: String(max),
++    step: String(step),
++    value: String(value),
++    "aria-label": `${label} value`,
++  });
++
++  // `onBegin` fires once per interaction (a whole drag, not every frame) so the
++  // undo history gets one entry per gesture.
++  let interacting = false;
++  const begin = () => {
++    if (interacting) return;
++    interacting = true;
++    onBegin?.();
++  };
++  const end = () => {
++    interacting = false;
++  };
++
++  const push = (next, commit) => {
++    const clamped = Math.min(max, Math.max(min, Number(next)));
++    if (Number.isNaN(clamped)) return;
++    range.value = String(clamped);
++    number.value = String(clamped);
++    onInput?.(clamped);
++    if (commit) onCommit?.(clamped);
++  };
++
++  const VALUE_KEYS = ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End"];
++  range.addEventListener("pointerdown", begin);
++  range.addEventListener("keydown", (event) => {
++    // Only keys that actually move the slider start an edit — ⌘Z on a focused
++    // slider is an undo, not the beginning of a new one.
++    if (event.metaKey || event.ctrlKey || event.altKey) return;
++    if (VALUE_KEYS.includes(event.key)) begin();
++  });
++  range.addEventListener("pointerup", end);
++  range.addEventListener("keyup", end);
++  range.addEventListener("blur", end);
++  range.addEventListener("input", () => {
++    begin();
++    push(range.value, false);
++  });
++  range.addEventListener("change", () => {
++    push(range.value, true);
++    end();
++  });
++  number.addEventListener("change", () => {
++    begin();
++    push(number.value, true);
++    end();
++  });
++
++  const labelNode = h(
++    "button",
++    {
++      type: "button",
++      class: "photo-slider-label",
++      title: `${label} — click to reset`,
++      onClick: () => {
++        begin();
++        push(neutral, true);
++        end();
++      },
++    },
++    label,
++  );
++
++  const control = h(
++    "div",
++    { class: "photo-slider-row" },
++    h("div", { class: "photo-slider-head" }, labelNode, h("div", { class: "photo-slider-value" }, number, suffix ? h("span", { class: "photo-unit" }, suffix) : null)),
++    range,
++  );
++
++  control.setValue = (next) => {
++    range.value = String(next);
++    number.value = String(next);
++  };
++  return control;
++}
++
++export function number_field({ label, value, min = 1, max = 100000, step = 1, suffix = "", onCommit, onBegin }) {
++  const input = h("input", {
++    type: "number",
++    class: "photo-number",
++    min: String(min),
++    max: String(max),
++    step: String(step),
++    value: String(value),
++    "aria-label": label,
++  });
++  const commit = () => {
++    onBegin?.();
++    onCommit?.(Number(input.value));
++  };
++  input.addEventListener("change", commit);
++  input.addEventListener("keydown", (event) => {
++    if (event.key === "Enter") {
++      event.preventDefault();
++      commit();
++    }
++  });
++
++  const field = h(
++    "label",
++    { class: "photo-field" },
++    h("span", { class: "photo-field-label" }, label),
++    h("span", { class: "photo-field-input" }, input, suffix ? h("span", { class: "photo-unit" }, suffix) : null),
++  );
++  field.setValue = (next) => {
++    input.value = String(next);
++  };
++  return field;
++}
++
++export function toggle({ label, checked, onChange }) {
++  const input = h("input", { type: "checkbox", class: "photo-checkbox", checked });
++  input.addEventListener("change", () => onChange?.(input.checked));
++  const node = h("label", { class: "photo-toggle" }, input, h("span", null, label));
++  node.setValue = (next) => {
++    input.checked = Boolean(next);
++  };
++  return node;
++}
+diff --git a/extensions/files/src/photo/crop-overlay.js b/extensions/files/src/photo/crop-overlay.js
+new file mode 100644
+index 0000000..823100d
+--- /dev/null
++++ b/extensions/files/src/photo/crop-overlay.js
+@@ -0,0 +1,267 @@
++import { clamp } from "@/lib/photo-math";
++import { h } from "@/lib/dom";
++
++const HANDLES = ["nw", "n", "ne", "e", "se", "s", "sw", "w"];
++const MIN_FRACTION = 0.02;
++
++function opposite(handle) {
++  return {
++    nw: { x: 1, y: 1 },
++    n: { x: 0.5, y: 1 },
++    ne: { x: 0, y: 1 },
++    e: { x: 0, y: 0.5 },
++    se: { x: 0, y: 0 },
++    s: { x: 0.5, y: 0 },
++    sw: { x: 1, y: 0 },
++    w: { x: 1, y: 0.5 },
++  }[handle];
++}
++
++/**
++ * Draggable crop rectangle drawn on top of the preview canvas. Works in
++ * normalized (0..1) coordinates so the same rectangle survives zooming,
++ * straightening and window resizes.
++ */
++export class CropOverlay {
++  constructor({ parent, onChange, onCommit, onApply, onBegin }) {
++    this.onChange = onChange;
++    this.onCommit = onCommit;
++    this.onApply = onApply;
++    this.onBegin = onBegin;
++    this.rect = { x: 0, y: 0, width: 1, height: 1 };
++    this.aspect = null;
++    this.drag = null;
++
++    this.box = h(
++      "div",
++      { class: "photo-crop-box", tabindex: "0" },
++      h("div", { class: "photo-crop-grid" }),
++      HANDLES.map((handle) =>
++        h("div", { class: `photo-crop-handle photo-crop-handle-${handle}`, dataset: { handle } }),
++      ),
++    );
++    this.root = h("div", { class: "photo-crop-layer" }, this.box);
++    parent.appendChild(this.root);
++
++    this.onPointerDown = (event) => this.startDrag(event);
++    this.onPointerMove = (event) => this.moveDrag(event);
++    this.onPointerUp = (event) => this.endDrag(event);
++    this.onKeyDown = (event) => this.handleKey(event);
++
++    this.root.addEventListener("pointerdown", this.onPointerDown);
++    this.root.addEventListener("pointermove", this.onPointerMove);
++    this.root.addEventListener("pointerup", this.onPointerUp);
++    this.root.addEventListener("pointercancel", this.onPointerUp);
++    this.box.addEventListener("keydown", this.onKeyDown);
++    this.onDoubleClick = () => this.onApply?.();
++    this.box.addEventListener("dblclick", this.onDoubleClick);
++  }
++
++  setFrame(frame) {
++    this.root.style.left = `${frame.left}px`;
++    this.root.style.top = `${frame.top}px`;
++    this.root.style.width = `${frame.width}px`;
++    this.root.style.height = `${frame.height}px`;
++  }
++
++  setRect(rect) {
++    this.rect = rect ?? { x: 0, y: 0, width: 1, height: 1 };
++    this.paint();
++  }
++
++  setAspect(aspect) {
++    this.aspect = aspect && aspect > 0 ? aspect : null;
++  }
++
++  setVisible(visible) {
++    this.root.classList.toggle("photo-crop-layer-hidden", !visible);
++  }
++
++  paint() {
++    const { x, y, width, height } = this.rect;
++    this.box.style.left = `${x * 100}%`;
++    this.box.style.top = `${y * 100}%`;
++    this.box.style.width = `${width * 100}%`;
++    this.box.style.height = `${height * 100}%`;
++  }
++
++  isFull() {
++    const epsilon = 0.001;
++    return (
++      this.rect.x < epsilon &&
++      this.rect.y < epsilon &&
++      this.rect.width > 1 - epsilon &&
++      this.rect.height > 1 - epsilon
++    );
++  }
++
++  size() {
++    const bounds = this.root.getBoundingClientRect();
++    return { width: Math.max(1, bounds.width), height: Math.max(1, bounds.height) };
++  }
++
++  // Aspect is expressed against the displayed image, so the ratio has to be
++  // converted into normalized units before it can constrain the rectangle.
++  normalizedAspect() {
++    if (!this.aspect) return null;
++    const size = this.size();
++    return this.aspect * (size.height / size.width);
++  }
++
++  startDrag(event) {
++    if (event.button !== 0) return;
++    const target = event.target instanceof HTMLElement ? event.target : null;
++    const handle = target?.dataset?.handle ?? null;
++    const inside = target === this.box || Boolean(target?.closest(".photo-crop-grid"));
++    const size = this.size();
++    const point = this.pointOf(event, size);
++    if (handle || inside) this.onBegin?.();
++
++    if (handle) {
++      this.drag = { kind: "resize", handle, size };
++    } else if (inside && this.isFull()) {
++      // Nothing is cropped yet, so the whole picture is "inside" the rectangle.
++      // Dragging there has to draw a new crop — moving a full-size rectangle
++      // could not go anywhere anyway.
++      this.drag = { kind: "draw", origin: point, size };
++      this.rect = { x: point.x, y: point.y, width: MIN_FRACTION, height: MIN_FRACTION };
++    } else if (inside) {
++      this.drag = { kind: "move", size, offsetX: point.x - this.rect.x, offsetY: point.y - this.rect.y };
++    } else {
++      // Dragging on the shaded area draws a brand new rectangle.
++      this.drag = { kind: "draw", origin: point, size };
++      this.rect = { x: point.x, y: point.y, width: MIN_FRACTION, height: MIN_FRACTION };
++    }
++
++    this.root.setPointerCapture(event.pointerId);
++    this.box.focus({ preventScroll: true });
++    event.preventDefault();
++  }
++
++  pointOf(event, size) {
++    const bounds = this.root.getBoundingClientRect();
++    return {
++      x: clamp((event.clientX - bounds.left) / size.width, 0, 1),
++      y: clamp((event.clientY - bounds.top) / size.height, 0, 1),
++    };
++  }
++
++  moveDrag(event) {
++    if (!this.drag) return;
++    const point = this.pointOf(event, this.drag.size);
++    if (this.drag.kind === "move") this.applyMove(point);
++    else if (this.drag.kind === "resize") this.applyResize(this.drag.handle, point);
++    else this.applyDraw(point);
++    this.paint();
++    this.onChange?.(this.rect);
++  }
++
++  applyMove(point) {
++    const width = this.rect.width;
++    const height = this.rect.height;
++    this.rect = {
++      x: clamp(point.x - this.drag.offsetX, 0, 1 - width),
++      y: clamp(point.y - this.drag.offsetY, 0, 1 - height),
++      width,
++      height,
++    };
++  }
++
++  applyDraw(point) {
++    const origin = this.drag.origin;
++    let left = Math.min(origin.x, point.x);
++    let top = Math.min(origin.y, point.y);
++    let width = Math.abs(point.x - origin.x);
++    let height = Math.abs(point.y - origin.y);
++    const aspect = this.normalizedAspect();
++    if (aspect) {
++      if (width / height > aspect) width = height * aspect;
++      else height = width / aspect;
++      if (point.x < origin.x) left = origin.x - width;
++      if (point.y < origin.y) top = origin.y - height;
++    }
++    this.rect = this.clampRect({ x: left, y: top, width, height });
++  }
++
++  applyResize(handle, point) {
++    const anchor = opposite(handle);
++    const rect = this.rect;
++    let left = rect.x;
++    let right = rect.x + rect.width;
++    let top = rect.y;
++    let bottom = rect.y + rect.height;
++
++    if (handle.includes("w")) left = Math.min(point.x, right - MIN_FRACTION);
++    if (handle.includes("e")) right = Math.max(point.x, left + MIN_FRACTION);
++    if (handle.includes("n")) top = Math.min(point.y, bottom - MIN_FRACTION);
++    if (handle.includes("s")) bottom = Math.max(point.y, top + MIN_FRACTION);
++
++    let width = right - left;
++    let height = bottom - top;
++    const aspect = this.normalizedAspect();
++    if (aspect) {
++      const horizontal = handle === "e" || handle === "w";
++      const vertical = handle === "n" || handle === "s";
++      if (horizontal) height = width / aspect;
++      else if (vertical) width = height * aspect;
++      else if (width / height > aspect) width = height * aspect;
++      else height = width / aspect;
++
++      // Grow away from the handle's opposite corner/edge.
++      left = anchor.x === 1 ? right - width : anchor.x === 0 ? left : left + (right - left) / 2 - width / 2;
++      top = anchor.y === 1 ? bottom - height : anchor.y === 0 ? top : top + (bottom - top) / 2 - height / 2;
++    }
++
++    this.rect = this.clampRect({ x: left, y: top, width, height });
++  }
++
++  clampRect(rect) {
++    const width = clamp(rect.width, MIN_FRACTION, 1);
++    const height = clamp(rect.height, MIN_FRACTION, 1);
++    return {
++      x: clamp(rect.x, 0, 1 - width),
++      y: clamp(rect.y, 0, 1 - height),
++      width,
++      height,
++    };
++  }
++
++  endDrag(event) {
++    if (!this.drag) return;
++    this.drag = null;
++    if (this.root.hasPointerCapture?.(event.pointerId)) this.root.releasePointerCapture(event.pointerId);
++    this.onCommit?.(this.rect);
++  }
++
++  handleKey(event) {
++    if (event.key === "Enter") {
++      event.preventDefault();
++      this.onApply?.();
++      return;
++    }
++    const step = (event.shiftKey ? 10 : 1) / Math.max(1, this.size().width);
++    const stepY = (event.shiftKey ? 10 : 1) / Math.max(1, this.size().height);
++    let next = null;
++    if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key)) this.onBegin?.();
++    if (event.key === "ArrowLeft") next = { ...this.rect, x: this.rect.x - step };
++    else if (event.key === "ArrowRight") next = { ...this.rect, x: this.rect.x + step };
++    else if (event.key === "ArrowUp") next = { ...this.rect, y: this.rect.y - stepY };
++    else if (event.key === "ArrowDown") next = { ...this.rect, y: this.rect.y + stepY };
++    if (!next) return;
++    event.preventDefault();
++    this.rect = this.clampRect(next);
++    this.paint();
++    this.onChange?.(this.rect);
++    this.onCommit?.(this.rect);
++  }
++
++  destroy() {
++    this.root.removeEventListener("pointerdown", this.onPointerDown);
++    this.root.removeEventListener("pointermove", this.onPointerMove);
++    this.root.removeEventListener("pointerup", this.onPointerUp);
++    this.root.removeEventListener("pointercancel", this.onPointerUp);
++    this.box.removeEventListener("keydown", this.onKeyDown);
++    this.box.removeEventListener("dblclick", this.onDoubleClick);
++    this.root.remove();
++  }
++}
+diff --git a/extensions/files/src/photo/icons.js b/extensions/files/src/photo/icons.js
+new file mode 100644
+index 0000000..82cdaa1
+--- /dev/null
++++ b/extensions/files/src/photo/icons.js
+@@ -0,0 +1,107 @@
++import { icon_svg } from "@/lib/dom";
++
++export function EditImageIcon() {
++  return icon_svg([
++    { d: "M3 5.5A1.5 1.5 0 0 1 4.5 4h15A1.5 1.5 0 0 1 21 5.5v8" },
++    { d: "M3 13.5V18.5A1.5 1.5 0 0 0 4.5 20H12" },
++    { d: "M3 16l4.5-4.5a2 2 0 0 1 2.8 0L14 15" },
++    { kind: "circle", attrs: { cx: "15.5", cy: "8.5", r: "1.5" } },
++    { d: "M20.5 15.5 16 20l-2.5.5.5-2.5 4.5-4.5a1.4 1.4 0 0 1 2 2z" },
++  ]);
++}
++
++export function RotateLeftIcon() {
++  return icon_svg([
++    { d: "M3 5v5h5" },
++    { d: "M3.5 10a8.5 8.5 0 1 1 1.6 6.5" },
++  ]);
++}
++
++export function RotateRightIcon() {
++  return icon_svg([
++    { d: "M21 5v5h-5" },
++    { d: "M20.5 10a8.5 8.5 0 1 0-1.6 6.5" },
++  ]);
++}
++
++export function FlipHorizontalIcon() {
++  return icon_svg([
++    { d: "M12 3v18" },
++    { d: "M9 7 4 12l5 5z" },
++    { d: "M15 7l5 5-5 5z" },
++  ]);
++}
++
++export function FlipVerticalIcon() {
++  return icon_svg([
++    { d: "M3 12h18" },
++    { d: "M7 9 12 4l5 5z" },
++    { d: "M7 15l5 5 5-5z" },
++  ]);
++}
++
++export function CropIcon() {
++  return icon_svg([
++    { d: "M6 2v14a2 2 0 0 0 2 2h14" },
++    { d: "M2 6h14a2 2 0 0 1 2 2v14" },
++  ]);
++}
++
++export function ResizeIcon() {
++  return icon_svg([
++    { d: "M4 4h9v9H4z" },
++    { d: "M11 11h9v9h-9z" },
++  ]);
++}
++
++export function ColorIcon() {
++  return icon_svg([
++    { d: "M4 7h9M17 7h3" },
++    { d: "M4 12h3M11 12h9" },
++    { d: "M4 17h13M21 17h-1" },
++    { kind: "circle", attrs: { cx: "15", cy: "7", r: "2" } },
++    { kind: "circle", attrs: { cx: "9", cy: "12", r: "2" } },
++    { kind: "circle", attrs: { cx: "19", cy: "17", r: "2" } },
++  ]);
++}
++
++export function ResetIcon() {
++  return icon_svg([
++    { d: "M3 5v5h5" },
++    { d: "M3.5 10a8.5 8.5 0 1 1 1.6 6.5" },
++  ]);
++}
++
++export function TrimIcon() {
++  return icon_svg([
++    { d: "M4 9V5a1 1 0 0 1 1-1h4" },
++    { d: "M20 9V5a1 1 0 0 0-1-1h-4" },
++    { d: "M4 15v4a1 1 0 0 0 1 1h4" },
++    { d: "M20 15v4a1 1 0 0 1-1 1h-4" },
++  ]);
++}
++
++export function CopyFileIcon() {
++  return icon_svg([
++    { d: "M9 9h10a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H9a1 1 0 0 1-1-1V10a1 1 0 0 1 1-1z" },
++    { d: "M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1" },
++  ]);
++}
++
++export function CheckIcon() {
++  return icon_svg([{ d: "M20 6 9 17l-5-5" }]);
++}
++
++export function UndoIcon() {
++  return icon_svg([
++    { d: "M3 7v6h6" },
++    { d: "M3.5 13a8 8 0 1 1 2 6" },
++  ]);
++}
++
++export function RedoIcon() {
++  return icon_svg([
++    { d: "M21 7v6h-6" },
++    { d: "M20.5 13a8 8 0 1 0-2 6" },
++  ]);
++}
+diff --git a/extensions/files/src/photo/photo-editor.js b/extensions/files/src/photo/photo-editor.js
+new file mode 100644
+index 0000000..8598ffc
+--- /dev/null
++++ b/extensions/files/src/photo/photo-editor.js
+@@ -0,0 +1,1065 @@
++import { basename, confirm_action, error_message, extname } from "@/lib/files";
++import { ext_for_mime, image_mime, is_encodable_image, is_lossy_mime } from "@/lib/languages";
++import { read_image_data_url } from "@/lib/image-data";
++import { blob_to_base64, path_exists, write_binary_file } from "@/lib/image-write";
++import {
++  clamp,
++  copy_path_candidate,
++  fit_scale,
++  inscribed_size,
++  normalize_angle,
++  replace_ext,
++  resize_dims,
++  scale_dims,
++} from "@/lib/photo-math";
++import { cls, h } from "@/lib/dom";
++import { crop_rect_px, canvas_to_blob, preview_source, render, stage_size } from "@/photo/pipeline";
++import { CropOverlay } from "@/photo/crop-overlay";
++import { initial_state, neutral_adjust, state_is_clean } from "@/photo/state";
++import { number_field, row, section, segmented, slider, toggle, tool_button } from "@/photo/controls";
++import {
++  CheckIcon,
++  ColorIcon,
++  CopyFileIcon,
++  CropIcon,
++  FlipHorizontalIcon,
++  FlipVerticalIcon,
++  RedoIcon,
++  ResetIcon,
++  ResizeIcon,
++  RotateLeftIcon,
++  RotateRightIcon,
++  TrimIcon,
++  UndoIcon,
++} from "@/photo/icons";
++import { SaveIcon } from "@/editor/icons";
++
++const PREVIEW_MAX = 2200;
++const HISTORY_LIMIT = 60;
++const ZOOM_STEPS = [0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4];
++const ASPECTS = [
++  { label: "Free", value: null },
++  { label: "Original", value: "original" },
++  { label: "1:1", value: 1 },
++  { label: "4:3", value: 4 / 3 },
++  { label: "3:2", value: 3 / 2 },
++  { label: "16:9", value: 16 / 9 },
++];
++const FULL_CROP = { x: 0, y: 0, width: 1, height: 1 };
++
++function format_dims(width, height) {
++  return `${Math.round(width)} × ${Math.round(height)}`;
++}
++
++/**
++ * The photo editor: mirror, straighten to a tenth of a degree, crop, resize and
++ * grade an image, then write it back to the workspace. Preview and export share
++ * one render pipeline, so the saved file matches what is on screen.
++ */
++export class PhotoEditor {
++  constructor({ parent, filePath, onDirty }) {
++    this.parent = parent;
++    this.filePath = filePath;
++    this.onDirty = onDirty;
++    this.disposed = false;
++    this.image = null;
++    this.preview = null;
++    this.state = null;
++    this.tool = "crop";
++    this.cropApplied = false;
++    this.zoom = 0; // 0 == fit to the stage
++    this.quality = 92;
++    this.format = "original";
++    this.saving = false;
++    this.dirty = false;
++    this.overwriteConfirmed = false;
++    this.lastWriteAt = 0;
++    this.frame = 0;
++    this.fields = {};
++    this.undoStack = [];
++    this.redoStack = [];
++    this.snapshotPending = false;
++
++    this.stage = h("div", { class: "photo-stage" });
++    this.holder = h("div", { class: "photo-holder" });
++    this.stage.appendChild(this.holder);
++    this.panel = h("div", { class: "photo-panel" });
++    this.toolbar = h("div", { class: "photo-tools" });
++    this.footer = h("div", { class: "photo-footer" });
++    this.sidebar = h("div", { class: "photo-sidebar" }, this.toolbar, this.panel, this.footer);
++    this.status = h("div", { class: "photo-status" }, "Loading…");
++    this.root = h("div", { class: "photo-editor" }, h("div", { class: "photo-stage-wrap" }, this.stage, this.status), this.sidebar);
++    parent.replaceChildren(this.root);
++
++    this.onResize = () => this.scheduleRender();
++    window.addEventListener("resize", this.onResize);
++
++    // On window, not the root: the shortcuts have to work even when focus sits
++    // on the tab body rather than inside the crop rectangle.
++    this.onKeyDown = (event) => this.handleKey(event);
++    window.addEventListener("keydown", this.onKeyDown);
++
++    void this.load();
++  }
++
++  async load() {
++    let dataUrl;
++    try {
++      dataUrl = await read_image_data_url(this.filePath);
++    } catch (err) {
++      this.fail(error_message(err));
++      return;
++    }
++    if (this.disposed) return;
++
++    const image = new Image();
++    image.src = dataUrl;
++    try {
++      await image.decode();
++    } catch {
++      this.fail("Could not decode this image");
++      return;
++    }
++    if (this.disposed) return;
++
++    this.image = image;
++    this.preview = preview_source(image, PREVIEW_MAX);
++    this.state = initial_state(image.naturalWidth, image.naturalHeight);
++    this.state.crop = { ...FULL_CROP };
++    this.status.remove();
++
++    this.overlay = new CropOverlay({
++      parent: this.holder,
++      onChange: (rect) => this.onCropDrag(rect),
++      onCommit: () => this.commitCrop(),
++      onApply: () => this.applyCrop(),
++      onBegin: () => this.snapshot(),
++    });
++
++    this.renderToolbar();
++    this.renderPanel();
++    this.renderFooter();
++    this.scheduleRender();
++  }
++
++  fail(message) {
++    this.status.textContent = message;
++    this.status.classList.add("photo-status-error");
++  }
++
++  // ----------------------------------------------------------------- history
++
++  cloneState() {
++    return JSON.parse(JSON.stringify(this.state));
++  }
++
++  /**
++   * Remember the state as it is *before* the edit that is about to happen.
++   * Calls that land in the same task collapse into one entry, so a button that
++   * changes two things is still a single undo step; a slider drag pushes once
++   * from its `onBegin` rather than once per frame.
++   */
++  snapshot() {
++    if (!this.state || this.snapshotPending) return;
++    this.snapshotPending = true;
++    queueMicrotask(() => {
++      this.snapshotPending = false;
++    });
++    this.undoStack.push(this.cloneState());
++    if (this.undoStack.length > HISTORY_LIMIT) this.undoStack.shift();
++    this.redoStack.length = 0;
++    this.updateHistoryButtons();
++  }
++
++  undo() {
++    if (!this.undoStack.length) return;
++    this.redoStack.push(this.cloneState());
++    this.restore(this.undoStack.pop());
++  }
++
++  redo() {
++    if (!this.redoStack.length) return;
++    this.undoStack.push(this.cloneState());
++    this.restore(this.redoStack.pop());
++  }
++
++  restore(state) {
++    this.state = state;
++    this.cropApplied = false;
++    this.overlay?.setAspect(this.resolvedAspect());
++    this.syncDirty();
++    this.renderPanel();
++    this.updateHistoryButtons();
++    this.scheduleRender();
++  }
++
++  clearHistory() {
++    this.undoStack = [];
++    this.redoStack = [];
++    this.updateHistoryButtons();
++  }
++
++  updateHistoryButtons() {
++    if (this.undoButton) this.undoButton.disabled = this.undoStack.length === 0;
++    if (this.redoButton) this.redoButton.disabled = this.redoStack.length === 0;
++  }
++
++  resolvedAspect() {
++    const value = this.state?.aspect;
++    if (value === "original") return this.image.naturalWidth / this.image.naturalHeight;
++    return typeof value === "number" && value > 0 ? value : null;
++  }
++
++  // ---------------------------------------------------------------- geometry
++
++  stageBounds() {
++    return stage_size(this.image.naturalWidth, this.image.naturalHeight, this.state.angle);
++  }
++
++  cropSize() {
++    const crop = crop_rect_px(this.state.crop, this.stageBounds());
++    return { width: crop.width, height: crop.height };
++  }
++
++  cropAspect() {
++    const size = this.cropSize();
++    return size.width / size.height;
++  }
++
++  showsCrop() {
++    if (this.tool === "rotate") return true;
++    return this.tool === "crop" && !this.cropApplied;
++  }
++
++  // Enter / double-click / the Apply button: stop drawing the rectangle and
++  // show the cropped result. The crop itself already lives in the state — this
++  // only switches what the stage previews.
++  applyCrop() {
++    if (this.cropApplied) return;
++    this.cropApplied = true;
++    this.renderPanel();
++    this.scheduleRender();
++  }
++
++  editCrop() {
++    if (!this.cropApplied) return;
++    this.cropApplied = false;
++    this.renderPanel();
++    this.scheduleRender();
++    requestAnimationFrame(() => this.focus());
++  }
++
++  contentSize() {
++    return this.showsCrop() ? this.stageBounds() : { width: this.state.output.width, height: this.state.output.height };
++  }
++
++  // ------------------------------------------------------------------ render
++
++  scheduleRender() {
++    if (this.frame || this.disposed || !this.image) return;
++    this.frame = requestAnimationFrame(() => {
++      this.frame = 0;
++      this.paint();
++    });
++  }
++
++  paint() {
++    if (this.disposed || !this.image) return;
++    const content = this.contentSize();
++    const area = this.stage.getBoundingClientRect();
++    const padding = 32;
++    const box = {
++      width: Math.max(64, area.width - padding),
++      height: Math.max(64, area.height - padding),
++    };
++    const fit = Math.min(1, fit_scale(content.width, content.height, box.width, box.height));
++    const factor = this.zoom > 0 ? this.zoom : fit;
++    const displayWidth = Math.max(1, Math.round(content.width * factor));
++    const displayHeight = Math.max(1, Math.round(content.height * factor));
++
++    const dpr = Math.min(2, window.devicePixelRatio || 1);
++    const wanted = displayWidth * dpr;
++    // Fall back to the full-resolution source only when the preview copy can no
++    // longer supply the pixels on screen.
++    const previewWidth = this.preview.canvas.width;
++    const useFull = this.preview.scale < 1 && wanted > previewWidth * 1.05;
++    const source = useFull ? this.image : this.preview.canvas;
++
++    const canvas = render(source, this.state, {
++      width: content.width,
++      height: content.height,
++      scale: wanted / content.width,
++      skipCrop: this.showsCrop(),
++    });
++    canvas.className = "photo-canvas";
++    canvas.style.width = `${displayWidth}px`;
++    canvas.style.height = `${displayHeight}px`;
++
++    this.holder.style.width = `${displayWidth}px`;
++    this.holder.style.height = `${displayHeight}px`;
++    const overlayRoot = this.overlay?.root;
++    this.holder.replaceChildren(canvas);
++    if (overlayRoot) this.holder.appendChild(overlayRoot);
++
++    this.overlay?.setFrame({ left: 0, top: 0, width: displayWidth, height: displayHeight });
++    this.overlay?.setRect(this.state.crop);
++    this.overlay?.setVisible(this.showsCrop());
++    this.stage.classList.toggle("photo-stage-scroll", factor > fit);
++    this.updateInfo();
++  }
++
++  // ------------------------------------------------------------------- state
++
++  update(mutate, { rebuild = false } = {}) {
++    mutate(this.state);
++    this.syncDirty();
++    if (rebuild) this.renderPanel();
++    this.syncFields();
++    this.scheduleRender();
++  }
++
++  syncDirty() {
++    const dirty = !state_is_clean(this.state, this.cropSize());
++    if (dirty === this.dirty) return;
++    this.dirty = dirty;
++    this.onDirty?.(dirty);
++  }
++
++  isDirty() {
++    return this.dirty;
++  }
++
++  // Output tracks the crop until the user types their own dimensions.
++  syncOutput() {
++    if (this.state.output.custom) return;
++    const size = this.cropSize();
++    this.state.output.width = size.width;
++    this.state.output.height = size.height;
++  }
++
++  setAngle(angle) {
++    this.update((state) => {
++      state.angle = normalize_angle(angle);
++      this.syncOutput();
++    });
++  }
++
++  onCropDrag(rect) {
++    this.state.crop = rect;
++    this.syncOutput();
++    this.updateInfo();
++    this.syncFields();
++  }
++
++  commitCrop() {
++    this.syncOutput();
++    this.syncDirty();
++    this.syncFields();
++    this.scheduleRender();
++  }
++
++  setCrop(rect) {
++    this.cropApplied = false;
++    this.update((state) => {
++      state.crop = rect;
++      this.syncOutput();
++    });
++  }
++
++  setAspect(value) {
++    this.snapshot();
++    const aspect = value === "original" ? this.image.naturalWidth / this.image.naturalHeight : value;
++    this.state.aspect = value;
++    this.overlay?.setAspect(aspect);
++    if (aspect) {
++      const bounds = this.stageBounds();
++      // Convert the pixel aspect into the normalized space of the stage.
++      const normalized = aspect * (bounds.height / bounds.width);
++      let width = this.state.crop.width;
++      let height = width / normalized;
++      if (height > 1) {
++        height = 1;
++        width = height * normalized;
++      }
++      if (width > 1) {
++        width = 1;
++        height = width / normalized;
++      }
++      const centerX = this.state.crop.x + this.state.crop.width / 2;
++      const centerY = this.state.crop.y + this.state.crop.height / 2;
++      this.setCrop({
++        x: clamp(centerX - width / 2, 0, 1 - width),
++        y: clamp(centerY - height / 2, 0, 1 - height),
++        width,
++        height,
++      });
++    }
++    this.renderPanel();
++  }
++
++  // Crop away the transparent wedges an arbitrary rotation leaves behind.
++  trimEdges() {
++    this.snapshot();
++    const bounds = this.stageBounds();
++    const inside = inscribed_size(this.image.naturalWidth, this.image.naturalHeight, this.state.angle);
++    const width = clamp(inside.width / bounds.width, 0.02, 1);
++    const height = clamp(inside.height / bounds.height, 0.02, 1);
++    this.setCrop({ x: (1 - width) / 2, y: (1 - height) / 2, width, height });
++  }
++
++  setOutput(value, edited) {
++    this.snapshot();
++    const size = this.cropSize();
++    const next = resize_dims({
++      width: edited === "width" ? value : this.state.output.width,
++      height: edited === "height" ? value : this.state.output.height,
++      sourceWidth: size.width,
++      sourceHeight: size.height,
++      lock: this.state.output.lock,
++      edited,
++    });
++    this.update((state) => {
++      state.output.width = next.width;
++      state.output.height = next.height;
++      state.output.custom = true;
++    });
++  }
++
++  setOutputPercent(percent) {
++    this.snapshot();
++    const size = this.cropSize();
++    const next = scale_dims(size.width, size.height, percent);
++    this.update((state) => {
++      state.output.width = next.width;
++      state.output.height = next.height;
++      state.output.custom = Math.round(percent) !== 100;
++    });
++  }
++
++  setAdjust(key, value) {
++    this.state.adjust[key] = value;
++    this.syncDirty();
++    this.scheduleRender();
++  }
++
++  resetAdjust() {
++    this.snapshot();
++    this.update((state) => {
++      state.adjust = neutral_adjust();
++    }, { rebuild: true });
++  }
++
++  resetAll() {
++    this.snapshot();
++    this.update((state) => {
++      state.angle = 0;
++      state.flipH = false;
++      state.flipV = false;
++      state.crop = { ...FULL_CROP };
++      state.aspect = null;
++      state.adjust = neutral_adjust();
++      state.output = {
++        width: this.image.naturalWidth,
++        height: this.image.naturalHeight,
++        lock: true,
++        custom: false,
++      };
++    }, { rebuild: true });
++    this.overlay?.setAspect(null);
++  }
++
++  // --------------------------------------------------------------------- UI
++
++  renderToolbar() {
++    const tools = [
++      { value: "crop", label: "Crop", icon: CropIcon },
++      { value: "rotate", label: "Rotate", icon: RotateRightIcon },
++      { value: "resize", label: "Resize", icon: ResizeIcon },
++      { value: "color", label: "Color", icon: ColorIcon },
++    ];
++    this.toolbar.replaceChildren(
++      ...tools.map((tool) =>
++        h(
++          "button",
++          {
++            type: "button",
++            class: cls("photo-tool", this.tool === tool.value && "photo-tool-active"),
++            "aria-pressed": String(this.tool === tool.value),
++            onClick: () => this.setTool(tool.value),
++          },
++          tool.icon(),
++          h("span", null, tool.label),
++        ),
++      ),
++    );
++  }
++
++  setTool(tool) {
++    if (this.tool === tool) return;
++    if (tool === "crop") this.cropApplied = false;
++    this.tool = tool;
++    this.renderToolbar();
++    this.renderPanel();
++    this.scheduleRender();
++  }
++
++  renderPanel() {
++    this.fields = {};
++    if (this.tool === "crop") this.panel.replaceChildren(...this.cropPanel());
++    else if (this.tool === "rotate") this.panel.replaceChildren(...this.rotatePanel());
++    else if (this.tool === "resize") this.panel.replaceChildren(...this.resizePanel());
++    else this.panel.replaceChildren(...this.colorPanel());
++    this.syncFields();
++  }
++
++  cropPanel() {
++    const size = this.cropSize();
++    this.fields.cropWidth = number_field({
++      label: "Width",
++      value: Math.round(size.width),
++      suffix: "px",
++      onCommit: (value) => this.setCropSize(value, "width"),
++    });
++    this.fields.cropHeight = number_field({
++      label: "Height",
++      value: Math.round(size.height),
++      suffix: "px",
++      onCommit: (value) => this.setCropSize(value, "height"),
++    });
++    // The number fields snapshot through setCropSize; the angle and colour
++    // sliders need the explicit hook because they fire per frame.
++
++    return [
++      section(
++        "Aspect ratio",
++        h(
++          "div",
++          { class: "photo-chips" },
++          ASPECTS.map((item) =>
++            h(
++              "button",
++              {
++                type: "button",
++                class: cls("photo-chip", this.state.aspect === item.value && "photo-chip-active"),
++                onClick: () => this.setAspect(item.value),
++              },
++              item.label,
++            ),
++          ),
++        ),
++        row(
++          tool_button("Portrait", null, () => this.swapAspect(), { tooltip: "Swap the ratio's orientation" }),
++          tool_button("Trim edges", TrimIcon(), () => this.trimEdges(), {
++            tooltip: "Crop to the largest rectangle without transparent corners",
++          }),
++        ),
++      ),
++      section("Crop size", row(this.fields.cropWidth, this.fields.cropHeight)),
++      section(
++        "",
++        row(
++          this.cropApplied
++            ? tool_button("Adjust crop", CropIcon(), () => this.editCrop(), { wide: true })
++            : tool_button("Apply crop  ⏎", CheckIcon(), () => this.applyCrop(), { wide: true, primary: true }),
++        ),
++        row(tool_button("Reset crop", ResetIcon(), () => this.setCrop({ ...FULL_CROP }), { wide: true })),
++        h(
++          "p",
++          { class: "photo-hint" },
++          this.cropApplied
++            ? "Cropped. Save writes this out — or keep going with Resize and Color."
++            : "Drag inside the picture to draw a crop, or drag the handles; arrow keys nudge it. Press Enter (or double-click) to apply, then Save.",
++        ),
++      ),
++    ];
++  }
++
++  swapAspect() {
++    this.snapshot();
++    const value = this.state.aspect;
++    if (value === null) return;
++    if (value === "original") {
++      this.setAspect(this.image.naturalHeight / this.image.naturalWidth);
++      return;
++    }
++    this.setAspect(1 / value);
++  }
++
++  setCropSize(value, edited) {
++    this.snapshot();
++    const bounds = this.stageBounds();
++    const crop = { ...this.state.crop };
++    if (edited === "width") {
++      const width = clamp(value / bounds.width, 0.02, 1);
++      crop.x = clamp(crop.x + (crop.width - width) / 2, 0, 1 - width);
++      crop.width = width;
++    } else {
++      const height = clamp(value / bounds.height, 0.02, 1);
++      crop.y = clamp(crop.y + (crop.height - height) / 2, 0, 1 - height);
++      crop.height = height;
++    }
++    this.setCrop(crop);
++  }
++
++  rotatePanel() {
++    this.fields.angle = slider({
++      label: "Angle",
++      value: this.state.angle,
++      min: -180,
++      max: 180,
++      step: 0.1,
++      neutral: 0,
++      suffix: "°",
++      onBegin: () => this.snapshot(),
++      onInput: (value) => this.setAngle(value),
++    });
++
++    return [
++      section(
++        "Straighten",
++        this.fields.angle,
++        row(
++          tool_button("−0.1°", null, () => this.nudgeAngle(-0.1)),
++          tool_button("−1°", null, () => this.nudgeAngle(-1)),
++          tool_button("+1°", null, () => this.nudgeAngle(1)),
++          tool_button("+0.1°", null, () => this.nudgeAngle(0.1)),
++        ),
++      ),
++      section(
++        "Quarter turns",
++        row(
++          tool_button("Rotate left", RotateLeftIcon(), () => this.nudgeAngle(-90), { iconOnly: true, tooltip: "Rotate 90° left" }),
++          tool_button("Rotate right", RotateRightIcon(), () => this.nudgeAngle(90), { iconOnly: true, tooltip: "Rotate 90° right" }),
++          tool_button("Mirror horizontally", FlipHorizontalIcon(), () => this.flip("flipH"), {
++            iconOnly: true,
++            active: this.state.flipH,
++            tooltip: "Mirror horizontally",
++          }),
++          tool_button("Mirror vertically", FlipVerticalIcon(), () => this.flip("flipV"), {
++            iconOnly: true,
++            active: this.state.flipV,
++            tooltip: "Mirror vertically",
++          }),
++        ),
++      ),
++      section(
++        "",
++        row(
++          tool_button("Trim edges", TrimIcon(), () => this.trimEdges(), { wide: true }),
++        ),
++        h("p", { class: "photo-hint" }, "Any angle, not just quarter turns. Trim removes the empty corners a tilt leaves behind."),
++      ),
++    ];
++  }
++
++  nudgeAngle(delta) {
++    this.snapshot();
++    const next = normalize_angle(Math.round((this.state.angle + delta) * 10) / 10);
++    this.setAngle(next);
++    this.fields.angle?.setValue?.(next);
++  }
++
++  flip(key) {
++    this.snapshot();
++    this.update((state) => {
++      state[key] = !state[key];
++    }, { rebuild: true });
++  }
++
++  resizePanel() {
++    const size = this.cropSize();
++    const percent = Math.round((this.state.output.width / Math.max(1, size.width)) * 100);
++    this.fields.outWidth = number_field({
++      label: "Width",
++      value: Math.round(this.state.output.width),
++      suffix: "px",
++      onCommit: (value) => this.setOutput(value, "width"),
++    });
++    this.fields.outHeight = number_field({
++      label: "Height",
++      value: Math.round(this.state.output.height),
++      suffix: "px",
++      onCommit: (value) => this.setOutput(value, "height"),
++    });
++    this.fields.lock = toggle({
++      label: "Keep aspect ratio",
++      checked: this.state.output.lock,
++      onChange: (checked) => {
++        this.snapshot();
++        this.state.output.lock = checked;
++      },
++    });
++    this.fields.percent = number_field({
++      label: "Scale",
++      value: percent,
++      min: 1,
++      max: 1000,
++      suffix: "%",
++      onCommit: (value) => this.setOutputPercent(value),
++    });
++
++    return [
++      section("Output size", row(this.fields.outWidth, this.fields.outHeight), this.fields.lock),
++      section(
++        "Scale",
++        row(this.fields.percent),
++        h(
++          "div",
++          { class: "photo-chips" },
++          [25, 50, 75, 100].map((value) =>
++            h(
++              "button",
++              { type: "button", class: "photo-chip", onClick: () => this.setOutputPercent(value) },
++              `${value}%`,
++            ),
++          ),
++        ),
++      ),
++      section(
++        "Fit to",
++        h(
++          "div",
++          { class: "photo-chips" },
++          [512, 1024, 1920, 2560].map((value) =>
++            h(
++              "button",
++              { type: "button", class: "photo-chip", onClick: () => this.fitLongest(value) },
++              `${value}px`,
++            ),
++          ),
++        ),
++        h("p", { class: "photo-hint" }, "Scales the cropped picture so its longest side matches."),
++      ),
++    ];
++  }
++
++  fitLongest(longest) {
++    this.snapshot();
++    const size = this.cropSize();
++    const factor = longest / Math.max(size.width, size.height);
++    this.setOutputPercent(Math.round(factor * 100 * 100) / 100);
++  }
++
++  colorPanel() {
++    const sliders = [
++      { key: "exposure", label: "Exposure", min: -100, max: 100, step: 1 },
++      { key: "brightness", label: "Brightness", min: -100, max: 100, step: 1 },
++      { key: "contrast", label: "Contrast", min: -100, max: 100, step: 1 },
++      { key: "saturation", label: "Saturation", min: -100, max: 100, step: 1 },
++      { key: "vibrance", label: "Vibrance", min: -100, max: 100, step: 1 },
++      { key: "temperature", label: "Temperature", min: -100, max: 100, step: 1 },
++      { key: "tint", label: "Tint", min: -100, max: 100, step: 1 },
++      { key: "hue", label: "Hue", min: -180, max: 180, step: 1, suffix: "°" },
++      { key: "gamma", label: "Gamma", min: 0.2, max: 3, step: 0.01, neutral: 1 },
++      { key: "sharpen", label: "Sharpen", min: 0, max: 100, step: 1 },
++    ];
++
++    return [
++      section(
++        "Adjustments",
++        ...sliders.map((item) =>
++          slider({
++            label: item.label,
++            value: this.state.adjust[item.key],
++            min: item.min,
++            max: item.max,
++            step: item.step,
++            neutral: item.neutral ?? 0,
++            suffix: item.suffix ?? "",
++            onBegin: () => this.snapshot(),
++            onInput: (value) => this.setAdjust(item.key, value),
++          }),
++        ),
++      ),
++      section(
++        "Effects",
++        toggle({
++          label: "Black & white",
++          checked: this.state.adjust.grayscale,
++          onChange: (checked) => {
++            this.snapshot();
++            this.setAdjust("grayscale", checked);
++          },
++        }),
++        toggle({
++          label: "Invert",
++          checked: this.state.adjust.invert,
++          onChange: (checked) => {
++            this.snapshot();
++            this.setAdjust("invert", checked);
++          },
++        }),
++        row(tool_button("Reset color", ResetIcon(), () => this.resetAdjust(), { wide: true })),
++      ),
++    ];
++  }
++
++  renderFooter() {
++    this.info = h("div", { class: "photo-info" });
++    this.qualityRow = h("div", { class: "photo-quality" });
++    this.saveButton = tool_button("Save", SaveIcon(), () => void this.save(), { wide: true });
++    this.copyButton = tool_button("Save a copy", CopyFileIcon(), () => void this.save({ copy: true }), { wide: true });
++    this.undoButton = tool_button("Undo", UndoIcon(), () => this.undo(), { iconOnly: true, tooltip: "Undo (⌘Z)" });
++    this.redoButton = tool_button("Redo", RedoIcon(), () => this.redo(), { iconOnly: true, tooltip: "Redo (⇧⌘Z)" });
++
++    this.footer.replaceChildren(
++      this.info,
++      h(
++        "div",
++        { class: "photo-export" },
++        segmented(
++          [
++            { label: "Original", value: "original" },
++            { label: "PNG", value: "image/png" },
++            { label: "JPEG", value: "image/jpeg" },
++            { label: "WebP", value: "image/webp" },
++          ],
++          this.format,
++          (value) => {
++            this.format = value;
++            this.renderFooter();
++            this.updateInfo();
++          },
++        ),
++        this.qualityRow,
++      ),
++      h("div", { class: "photo-actions" }, this.saveButton, this.copyButton),
++      h(
++        "div",
++        { class: "photo-history" },
++        this.undoButton,
++        this.redoButton,
++        tool_button("Reset all edits", ResetIcon(), () => this.resetAll(), { wide: true }),
++      ),
++    );
++    this.updateHistoryButtons();
++
++    if (is_lossy_mime(this.exportMime())) {
++      this.qualityRow.replaceChildren(
++        slider({
++          label: "Quality",
++          value: this.quality,
++          min: 10,
++          max: 100,
++          step: 1,
++          neutral: 92,
++          suffix: "%",
++          onInput: (value) => {
++            this.quality = value;
++          },
++        }),
++      );
++    } else {
++      this.qualityRow.replaceChildren();
++    }
++    this.updateInfo();
++  }
++
++  updateInfo() {
++    if (!this.info || !this.image) return;
++    const output = this.state.output;
++    const target = this.targetPath();
++    const parts = [
++      h("span", { class: "photo-info-item" }, `${format_dims(this.image.naturalWidth, this.image.naturalHeight)} → ${format_dims(output.width, output.height)}`),
++    ];
++    if (this.state.angle !== 0) {
++      parts.push(h("span", { class: "photo-info-item" }, `${this.state.angle.toFixed(1)}°`));
++    }
++    if (target !== this.filePath) {
++      parts.push(h("span", { class: "photo-info-item photo-info-note" }, `saves as ${basename(target)}`));
++    }
++    this.info.replaceChildren(...parts);
++  }
++
++  // ------------------------------------------------------------------ saving
++
++  exportMime() {
++    if (this.format !== "original") return this.format;
++    return is_encodable_image(this.filePath) ? image_mime(this.filePath) : "image/png";
++  }
++
++  targetPath() {
++    const mime = this.exportMime();
++    const ext = ext_for_mime(mime);
++    const current = extname(this.filePath);
++    if (current === ext) return this.filePath;
++    if (mime === "image/jpeg" && current === ".jpeg") return this.filePath;
++    return replace_ext(this.filePath, ext);
++  }
++
++  async uniqueCopyPath() {
++    const ext = ext_for_mime(this.exportMime());
++    for (let attempt = 1; attempt < 100; attempt += 1) {
++      const candidate = copy_path_candidate(this.filePath, ext, attempt);
++      // eslint-disable-next-line no-await-in-loop
++      if (!(await path_exists(candidate))) return candidate;
++    }
++    return copy_path_candidate(this.filePath, ext, Date.now());
++  }
++
++  async save({ copy = false } = {}) {
++    if (this.saving || !this.image) return false;
++    const mime = this.exportMime();
++    let target = this.targetPath();
++    const overwrites = !copy && target === this.filePath;
++
++    if (copy || (!overwrites && (await path_exists(target)))) {
++      target = await this.uniqueCopyPath();
++    }
++
++    if (overwrites && !this.overwriteConfirmed) {
++      const ok = await confirm_action({
++        title: "Overwrite image",
++        message: `${basename(this.filePath)} will be replaced with the edited version. This cannot be undone.`,
++        confirmLabel: "Overwrite",
++      });
++      if (!ok) return false;
++      this.overwriteConfirmed = true;
++    }
++
++    this.saving = true;
++    this.setBusy(true);
++    try {
++      const canvas = render(this.image, this.state, {
++        background: mime === "image/jpeg" ? "#ffffff" : null,
++      });
++      const blob = await canvas_to_blob(canvas, mime, is_lossy_mime(mime) ? this.quality / 100 : undefined);
++      const base64 = await blob_to_base64(blob);
++      await write_binary_file(target, base64);
++      this.lastWriteAt = Date.now();
++      if (target === this.filePath) {
++        await this.adopt(blob);
++      } else {
++        await muxy
++          .toast({ title: "Photo editor", body: `Saved ${basename(target)}`, variant: "info" })
++          .catch(() => undefined);
++      }
++      return true;
++    } catch (err) {
++      await muxy
++        .dialog.alert({ title: "Save failed", message: error_message(err), style: "critical" })
++        .catch(() => undefined);
++      return false;
++    } finally {
++      this.saving = false;
++      this.setBusy(false);
++    }
++  }
++
++  setBusy(busy) {
++    this.root.classList.toggle("photo-editor-busy", busy);
++    if (this.saveButton) this.saveButton.disabled = busy;
++    if (this.copyButton) this.copyButton.disabled = busy;
++  }
++
++  // After overwriting the original, continue from the bytes now on disk so a
++  // second round of edits does not re-apply the first.
++  async adopt(blob) {
++    const url = URL.createObjectURL(blob);
++    try {
++      const image = new Image();
++      image.src = url;
++      await image.decode();
++      if (this.disposed) return;
++      this.image = image;
++      this.preview = preview_source(image, PREVIEW_MAX);
++      this.state = initial_state(image.naturalWidth, image.naturalHeight);
++      this.state.crop = { ...FULL_CROP };
++      this.overlay?.setAspect(null);
++      this.clearHistory();
++      this.syncDirty();
++      this.renderPanel();
++      this.renderFooter();
++      this.scheduleRender();
++    } finally {
++      URL.revokeObjectURL(url);
++    }
++  }
++
++  // The editor shell asks before re-mounting on a `file.changed` event: our own
++  // save triggers one, and re-mounting then would throw away the adopted state.
++  suppressReload() {
++    return Date.now() - this.lastWriteAt < 2000;
++  }
++
++  syncFields() {
++    if (!this.image) return;
++    const cropSize = this.cropSize();
++    this.fields.cropWidth?.setValue?.(Math.round(cropSize.width));
++    this.fields.cropHeight?.setValue?.(Math.round(cropSize.height));
++    this.fields.outWidth?.setValue?.(Math.round(this.state.output.width));
++    this.fields.outHeight?.setValue?.(Math.round(this.state.output.height));
++    this.fields.percent?.setValue?.(
++      Math.round((this.state.output.width / Math.max(1, cropSize.width)) * 100),
++    );
++    this.fields.angle?.setValue?.(this.state.angle);
++  }
++
++  handleKey(event) {
++    if (this.disposed || !this.image) return;
++    const target = event.target;
++    // Text fields keep their own native undo; a focused slider is not one.
++    const field = target instanceof HTMLElement ? target.closest("input, textarea, select") : null;
++    const isSlider = field instanceof HTMLInputElement && field.type === "range";
++    if (field && !isSlider) return;
++
++    if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "z") {
++      event.preventDefault();
++      event.stopPropagation();
++      if (event.shiftKey) this.redo();
++      else this.undo();
++      return;
++    }
++    if (event.metaKey || event.ctrlKey || event.altKey) return;
++    if (isSlider) return; // Arrow keys belong to the slider itself.
++    const key = event.key.toLowerCase();
++    if (event.key === "Enter" && this.tool === "crop") this.applyCrop();
++    else if (key === "[") this.nudgeAngle(-1);
++    else if (key === "]") this.nudgeAngle(1);
++    else if (key === "h") this.flip("flipH");
++    else if (key === "v") this.flip("flipV");
++    else if (key === "c") this.setTool("crop");
++    else if (key === "r") this.setTool("rotate");
++    else if (key === "s") this.setTool("resize");
++    else if (key === "a") this.setTool("color");
++    else if (key === "0") this.setZoom(0);
++    else if (key === "+" || key === "=") this.stepZoom(1);
++    else if (key === "-") this.stepZoom(-1);
++    else return;
++    event.preventDefault();
++  }
++
++  setZoom(zoom) {
++    this.zoom = zoom;
++    this.scheduleRender();
++  }
++
++  stepZoom(direction) {
++    const content = this.contentSize();
++    const area = this.stage.getBoundingClientRect();
++    const fit = Math.min(1, fit_scale(content.width, content.height, area.width - 32, area.height - 32));
++    const current = this.zoom > 0 ? this.zoom : fit;
++    const steps = direction > 0 ? ZOOM_STEPS : [...ZOOM_STEPS].reverse();
++    const next = steps.find((step) => (direction > 0 ? step > current + 0.001 : step < current - 0.001));
++    this.setZoom(next ?? current);
++  }
++
++  focus() {
++    this.overlay?.box?.focus?.({ preventScroll: true });
++  }
++
++  updateConfig() {}
++
++  destroy() {
++    this.disposed = true;
++    if (this.frame) cancelAnimationFrame(this.frame);
++    window.removeEventListener("resize", this.onResize);
++    window.removeEventListener("keydown", this.onKeyDown);
++    this.overlay?.destroy();
++    this.overlay = null;
++    this.root?.remove();
++    this.root = null;
++    this.image = null;
++    this.preview = null;
++  }
++}
+diff --git a/extensions/files/src/photo/pipeline.js b/extensions/files/src/photo/pipeline.js
+new file mode 100644
+index 0000000..ecd655f
+--- /dev/null
++++ b/extensions/files/src/photo/pipeline.js
+@@ -0,0 +1,141 @@
++import { DEG, clamp, normalize_angle, rotated_size } from "@/lib/photo-math";
++import { apply_adjustments, apply_sharpen } from "@/photo/adjust";
++
++export function make_canvas(width, height) {
++  const canvas = document.createElement("canvas");
++  canvas.width = Math.max(1, Math.round(width));
++  canvas.height = Math.max(1, Math.round(height));
++  return canvas;
++}
++
++function context_of(canvas) {
++  const ctx = canvas.getContext("2d", { willReadFrequently: true });
++  if (!ctx) throw new Error("Canvas is unavailable");
++  ctx.imageSmoothingEnabled = true;
++  ctx.imageSmoothingQuality = "high";
++  return ctx;
++}
++
++// Bounds of the mirrored + rotated image, in source pixels.
++export function stage_size(width, height, angle) {
++  const size = rotated_size(width, height, angle);
++  return { width: Math.max(1, Math.round(size.width)), height: Math.max(1, Math.round(size.height)) };
++}
++
++// Mirror + rotate. Everything downstream (crop, resize) works on this canvas,
++// which is why an arbitrary angle costs no more than a quarter turn.
++export function draw_stage(source, state) {
++  const width = source.width ?? source.naturalWidth;
++  const height = source.height ?? source.naturalHeight;
++  const angle = normalize_angle(state.angle);
++  const bounds = stage_size(width, height, angle);
++  const canvas = make_canvas(bounds.width, bounds.height);
++  const ctx = context_of(canvas);
++
++  ctx.translate(bounds.width / 2, bounds.height / 2);
++  ctx.rotate(angle * DEG);
++  ctx.scale(state.flipH ? -1 : 1, state.flipV ? -1 : 1);
++  ctx.drawImage(source, -width / 2, -height / 2, width, height);
++  return canvas;
++}
++
++// Normalized crop (0..1 of the stage) -> stage pixels.
++export function crop_rect_px(crop, bounds) {
++  if (!crop) return { x: 0, y: 0, width: bounds.width, height: bounds.height };
++  const width = Math.max(1, Math.round(clamp(crop.width, 0, 1) * bounds.width));
++  const height = Math.max(1, Math.round(clamp(crop.height, 0, 1) * bounds.height));
++  return {
++    x: Math.round(clamp(crop.x, 0, 1) * bounds.width),
++    y: Math.round(clamp(crop.y, 0, 1) * bounds.height),
++    width,
++    height,
++  };
++}
++
++// Downscale in halving steps so large reductions stay smooth instead of aliasing.
++function step_down(source, targetWidth, targetHeight) {
++  let current = source;
++  let width = current.width;
++  let height = current.height;
++  while (width / 2 >= targetWidth && height / 2 >= targetHeight && width > 2 && height > 2) {
++    width = Math.max(targetWidth, Math.floor(width / 2));
++    height = Math.max(targetHeight, Math.floor(height / 2));
++    const next = make_canvas(width, height);
++    context_of(next).drawImage(current, 0, 0, width, height);
++    current = next;
++  }
++  return current;
++}
++
++/**
++ * Full render: mirror -> rotate -> crop -> resize -> colour.
++ *
++ * `scale` renders a proportionally smaller copy for the live preview; the same
++ * function at scale 1 produces the bytes that get written to disk.
++ */
++export function render(source, state, opts = {}) {
++  const scale = opts.scale ?? 1;
++  const stage = opts.stage ?? draw_stage(source, state);
++  const bounds = { width: stage.width, height: stage.height };
++  const crop = opts.skipCrop ? { x: 0, y: 0, ...bounds } : crop_rect_px(state.crop, bounds);
++
++  const targetWidth = Math.max(1, Math.round((opts.width ?? state.output.width) * scale));
++  const targetHeight = Math.max(1, Math.round((opts.height ?? state.output.height) * scale));
++
++  let piece = stage;
++  if (crop.width !== bounds.width || crop.height !== bounds.height) {
++    piece = make_canvas(crop.width, crop.height);
++    context_of(piece).drawImage(stage, -crop.x, -crop.y);
++  }
++
++  const reduced = step_down(piece, targetWidth, targetHeight);
++  const canvas = make_canvas(targetWidth, targetHeight);
++  const ctx = context_of(canvas);
++  if (opts.background) {
++    ctx.fillStyle = opts.background;
++    ctx.fillRect(0, 0, canvas.width, canvas.height);
++  }
++  ctx.drawImage(reduced, 0, 0, targetWidth, targetHeight);
++
++  if (opts.adjust !== false) {
++    const data = ctx.getImageData(0, 0, canvas.width, canvas.height);
++    apply_adjustments(data, state.adjust);
++    apply_sharpen(data, state.adjust.sharpen);
++    ctx.putImageData(data, 0, 0);
++  }
++
++  return canvas;
++}
++
++// Source used for the live preview: a one-time downscale keeps every slider
++// drag cheap no matter how large the original is.
++export function preview_source(image, maxSize) {
++  const width = image.naturalWidth ?? image.width;
++  const height = image.naturalHeight ?? image.height;
++  const longest = Math.max(width, height);
++  if (longest <= maxSize) return { canvas: to_canvas(image), scale: 1 };
++  const scale = maxSize / longest;
++  const targetWidth = Math.max(1, Math.round(width * scale));
++  const targetHeight = Math.max(1, Math.round(height * scale));
++  const reduced = step_down(to_canvas(image), targetWidth, targetHeight);
++  const sized = make_canvas(targetWidth, targetHeight);
++  context_of(sized).drawImage(reduced, 0, 0, targetWidth, targetHeight);
++  return { canvas: sized, scale };
++}
++
++function to_canvas(image) {
++  if (image instanceof HTMLCanvasElement) return image;
++  const canvas = make_canvas(image.naturalWidth ?? image.width, image.naturalHeight ?? image.height);
++  context_of(canvas).drawImage(image, 0, 0);
++  return canvas;
++}
++
++export function canvas_to_blob(canvas, type, quality) {
++  return new Promise((resolve, reject) => {
++    canvas.toBlob(
++      (blob) => (blob ? resolve(blob) : reject(new Error("Could not encode the image"))),
++      type,
++      quality,
++    );
++  });
++}
+diff --git a/extensions/files/src/photo/state.js b/extensions/files/src/photo/state.js
+new file mode 100644
+index 0000000..d713d95
+--- /dev/null
++++ b/extensions/files/src/photo/state.js
+@@ -0,0 +1,75 @@
++// Edit state for the photo editor. The crop rectangle is normalized (0..1) to
++// the mirrored + rotated image, so it keeps its place while the user carries on
++// straightening and never has to be re-derived when the stage bounds change.
++
++export const ADJUST_KEYS = [
++  "exposure",
++  "brightness",
++  "contrast",
++  "gamma",
++  "saturation",
++  "vibrance",
++  "temperature",
++  "tint",
++  "hue",
++  "sharpen",
++];
++
++export const NEUTRAL_ADJUST = {
++  exposure: 0,
++  brightness: 0,
++  contrast: 0,
++  gamma: 1,
++  saturation: 0,
++  vibrance: 0,
++  temperature: 0,
++  tint: 0,
++  hue: 0,
++  sharpen: 0,
++  grayscale: false,
++  invert: false,
++};
++
++export function neutral_adjust() {
++  return { ...NEUTRAL_ADJUST };
++}
++
++export function initial_state(width, height) {
++  return {
++    angle: 0,
++    flipH: false,
++    flipV: false,
++    crop: null, // null == the whole (rotated) image
++    aspect: null,
++    output: { width, height, lock: true, custom: false },
++    adjust: neutral_adjust(),
++  };
++}
++
++export function adjust_is_neutral(adjust) {
++  for (const key of ADJUST_KEYS) {
++    if (adjust[key] !== NEUTRAL_ADJUST[key]) return false;
++  }
++  return adjust.grayscale === false && adjust.invert === false;
++}
++
++export function crop_is_full(crop) {
++  if (!crop) return true;
++  const epsilon = 0.001;
++  return (
++    Math.abs(crop.x) < epsilon &&
++    Math.abs(crop.y) < epsilon &&
++    Math.abs(crop.width - 1) < epsilon &&
++    Math.abs(crop.height - 1) < epsilon
++  );
++}
++
++export function state_is_clean(state, cropSize) {
++  if (state.angle !== 0 || state.flipH || state.flipV) return false;
++  if (!crop_is_full(state.crop)) return false;
++  if (!adjust_is_neutral(state.adjust)) return false;
++  return (
++    Math.round(state.output.width) === Math.round(cropSize.width) &&
++    Math.round(state.output.height) === Math.round(cropSize.height)
++  );
++}
+diff --git a/extensions/files/src/styles.css b/extensions/files/src/styles.css
+index 7abcd05..adbd574 100644
+--- a/extensions/files/src/styles.css
++++ b/extensions/files/src/styles.css
+@@ -34,6 +34,7 @@
+   --s7: 16px;
+   --s8: 20px;
+   --s9: 24px;
++  --font-caption: 10px;
+   --font-footnote: 11px;
+   --font-body: 12px;
+   --font-emphasis: 13px;
+@@ -1280,3 +1281,487 @@ textarea {
+   height: 16px;
+   accent-color: var(--muxy-accent);
+ }
++
++/* ---------------------------------------------------------------- photo editor */
++
++.photo-editor {
++  display: flex;
++  flex: 1;
++  min-height: 0;
++  min-width: 0;
++}
++
++.photo-stage-wrap {
++  position: relative;
++  display: flex;
++  flex: 1;
++  min-width: 0;
++  min-height: 0;
++}
++
++.photo-stage {
++  display: flex;
++  flex: 1;
++  min-width: 0;
++  min-height: 0;
++  align-items: center;
++  justify-content: center;
++  overflow: hidden;
++  padding: var(--s7);
++  background-color: var(--muxy-surface);
++  background-image:
++    linear-gradient(45deg, var(--muxy-hover) 25%, transparent 25%),
++    linear-gradient(-45deg, var(--muxy-hover) 25%, transparent 25%),
++    linear-gradient(45deg, transparent 75%, var(--muxy-hover) 75%),
++    linear-gradient(-45deg, transparent 75%, var(--muxy-hover) 75%);
++  background-size: 16px 16px;
++  background-position: 0 0, 0 8px, 8px -8px, -8px 0;
++}
++
++.photo-stage-scroll {
++  align-items: safe center;
++  justify-content: safe center;
++  overflow: auto;
++}
++
++.photo-holder {
++  position: relative;
++  flex: 0 0 auto;
++  line-height: 0;
++}
++
++.photo-canvas {
++  display: block;
++  border-radius: var(--radius);
++  box-shadow: 0 0 0 1px var(--muxy-border);
++}
++
++.photo-editor-busy {
++  cursor: progress;
++}
++
++.photo-status {
++  position: absolute;
++  inset: 0;
++  display: flex;
++  align-items: center;
++  justify-content: center;
++  color: var(--muxy-foreground-muted);
++  font-size: var(--font-body);
++}
++
++.photo-status-error {
++  color: var(--muxy-foreground);
++}
++
++/* crop overlay */
++
++.photo-crop-layer {
++  position: absolute;
++  touch-action: none;
++}
++
++.photo-crop-layer-hidden {
++  display: none;
++}
++
++.photo-crop-box {
++  position: absolute;
++  box-sizing: border-box;
++  border: 1px solid var(--muxy-background);
++  box-shadow:
++    0 0 0 1px var(--muxy-accent),
++    0 0 0 9999px color-mix(in srgb, var(--muxy-background) 62%, transparent);
++  cursor: move;
++}
++
++.photo-crop-box:focus-visible {
++  outline: none;
++  box-shadow:
++    0 0 0 2px var(--muxy-accent),
++    0 0 0 9999px color-mix(in srgb, var(--muxy-background) 62%, transparent);
++}
++
++.photo-crop-grid {
++  position: absolute;
++  inset: 0;
++  background-image:
++    linear-gradient(to right, color-mix(in srgb, var(--muxy-background) 70%, transparent) 1px, transparent 1px),
++    linear-gradient(to bottom, color-mix(in srgb, var(--muxy-background) 70%, transparent) 1px, transparent 1px);
++  background-size: 33.333% 33.333%;
++  background-position: 33.333% 33.333%;
++  pointer-events: none;
++}
++
++.photo-crop-handle {
++  position: absolute;
++  width: 12px;
++  height: 12px;
++  border: 1px solid var(--muxy-background);
++  border-radius: 2px;
++  background: var(--muxy-accent);
++}
++
++.photo-crop-handle-nw { left: -6px; top: -6px; cursor: nwse-resize; }
++.photo-crop-handle-n { left: calc(50% - 6px); top: -6px; cursor: ns-resize; }
++.photo-crop-handle-ne { right: -6px; top: -6px; cursor: nesw-resize; }
++.photo-crop-handle-e { right: -6px; top: calc(50% - 6px); cursor: ew-resize; }
++.photo-crop-handle-se { right: -6px; bottom: -6px; cursor: nwse-resize; }
++.photo-crop-handle-s { left: calc(50% - 6px); bottom: -6px; cursor: ns-resize; }
++.photo-crop-handle-sw { left: -6px; bottom: -6px; cursor: nesw-resize; }
++.photo-crop-handle-w { left: -6px; top: calc(50% - 6px); cursor: ew-resize; }
++
++/* sidebar */
++
++.photo-sidebar {
++  display: flex;
++  flex: 0 0 268px;
++  width: 268px;
++  min-height: 0;
++  flex-direction: column;
++  border-left: 1px solid var(--muxy-border);
++  background: var(--muxy-background);
++}
++
++.photo-tools {
++  display: flex;
++  flex: 0 0 auto;
++  gap: var(--s1);
++  padding: var(--s3) var(--s3) 0;
++}
++
++.photo-tool {
++  display: flex;
++  flex: 1 1 0;
++  flex-direction: column;
++  align-items: center;
++  gap: var(--s1);
++  padding: var(--s3) var(--s2);
++  border: 1px solid transparent;
++  border-radius: var(--radius);
++  background: transparent;
++  color: var(--muxy-foreground-muted);
++  font-size: var(--font-caption, 10px);
++  cursor: pointer;
++}
++
++.photo-tool svg {
++  width: var(--icon);
++  height: var(--icon);
++  stroke-width: 1.5;
++}
++
++.photo-tool:hover {
++  background: var(--muxy-hover);
++  color: var(--muxy-foreground);
++}
++
++.photo-tool-active {
++  background: var(--muxy-surface);
++  border-color: var(--muxy-border);
++  color: var(--muxy-accent);
++}
++
++.photo-panel {
++  flex: 1 1 auto;
++  min-height: 0;
++  overflow-y: auto;
++  padding: var(--s4) var(--s5);
++}
++
++.photo-section {
++  display: flex;
++  flex-direction: column;
++  gap: var(--s3);
++  padding: var(--s4) 0;
++  border-bottom: 1px solid var(--muxy-border);
++}
++
++.photo-section:last-child {
++  border-bottom: none;
++}
++
++.photo-section-title {
++  margin: 0;
++  color: var(--muxy-foreground-muted);
++  font-size: var(--font-footnote);
++  font-weight: 600;
++  text-transform: uppercase;
++  letter-spacing: 0.04em;
++}
++
++.photo-row {
++  display: flex;
++  align-items: center;
++  gap: var(--s2);
++}
++
++.photo-row > * {
++  flex: 1 1 0;
++  min-width: 0;
++}
++
++.photo-hint {
++  margin: 0;
++  color: var(--muxy-foreground-muted);
++  font-size: var(--font-footnote);
++  line-height: 1.4;
++}
++
++.photo-button {
++  display: inline-flex;
++  align-items: center;
++  justify-content: center;
++  gap: var(--s2);
++  height: 28px;
++  padding: 0 var(--s5);
++  border: 1px solid var(--muxy-border);
++  border-radius: var(--radius);
++  background: var(--muxy-surface);
++  color: var(--muxy-foreground);
++  font-size: var(--font-footnote);
++  white-space: nowrap;
++  cursor: pointer;
++}
++
++.photo-button svg {
++  width: var(--icon-sm);
++  height: var(--icon-sm);
++}
++
++.photo-button:hover:not(:disabled) {
++  background: var(--muxy-hover);
++  border-color: var(--muxy-accent);
++}
++
++.photo-button:disabled {
++  opacity: 0.5;
++  cursor: default;
++}
++
++.photo-button-active {
++  border-color: var(--muxy-accent);
++  color: var(--muxy-accent);
++}
++
++.photo-button-wide {
++  width: 100%;
++}
++
++.photo-button-primary {
++  border-color: var(--muxy-accent);
++  background: var(--muxy-accent);
++  color: var(--muxy-background);
++}
++
++.photo-button-primary:hover:not(:disabled) {
++  background: color-mix(in srgb, var(--muxy-accent) 85%, var(--muxy-foreground));
++  color: var(--muxy-background);
++}
++
++.photo-chips {
++  display: flex;
++  flex-wrap: wrap;
++  gap: var(--s2);
++}
++
++.photo-chip {
++  padding: var(--s1) var(--s3);
++  border: 1px solid var(--muxy-border);
++  border-radius: var(--s2);
++  background: var(--muxy-surface);
++  color: var(--muxy-foreground-muted);
++  font-size: var(--font-footnote);
++  cursor: pointer;
++}
++
++.photo-chip:hover {
++  background: var(--muxy-hover);
++  color: var(--muxy-foreground);
++}
++
++.photo-chip-active {
++  border-color: var(--muxy-accent);
++  color: var(--muxy-accent);
++}
++
++.photo-slider-row {
++  display: flex;
++  flex-direction: column;
++  gap: var(--s1);
++}
++
++.photo-slider-head {
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  gap: var(--s2);
++}
++
++.photo-slider-label {
++  padding: 0;
++  border: none;
++  background: none;
++  color: var(--muxy-foreground);
++  font-size: var(--font-body);
++  cursor: pointer;
++}
++
++.photo-slider-label:hover {
++  color: var(--muxy-accent);
++}
++
++.photo-slider-value {
++  display: flex;
++  align-items: center;
++  gap: 1px;
++  color: var(--muxy-foreground-muted);
++}
++
++.photo-slider {
++  width: 100%;
++  height: 18px;
++  accent-color: var(--muxy-accent);
++}
++
++.photo-number {
++  width: 100%;
++  height: var(--control);
++  padding: 0 var(--s2);
++  border: 1px solid var(--muxy-border);
++  border-radius: var(--s2);
++  background: var(--muxy-surface);
++  color: var(--muxy-foreground);
++  font-family: "SF Mono", Menlo, monospace;
++  font-size: var(--font-footnote);
++}
++
++.photo-number-compact {
++  width: 62px;
++  text-align: right;
++}
++
++.photo-number:focus {
++  outline: none;
++  border-color: var(--muxy-accent);
++}
++
++.photo-unit {
++  color: var(--muxy-foreground-muted);
++  font-size: var(--font-footnote);
++}
++
++.photo-field {
++  display: flex;
++  flex-direction: column;
++  gap: var(--s1);
++}
++
++.photo-field-label {
++  color: var(--muxy-foreground-muted);
++  font-size: var(--font-footnote);
++}
++
++.photo-field-input {
++  display: flex;
++  align-items: center;
++  gap: var(--s2);
++}
++
++.photo-toggle {
++  display: flex;
++  align-items: center;
++  gap: var(--s3);
++  color: var(--muxy-foreground);
++  font-size: var(--font-body);
++  cursor: pointer;
++}
++
++.photo-checkbox {
++  accent-color: var(--muxy-accent);
++}
++
++.photo-segmented {
++  display: flex;
++  gap: 1px;
++  padding: 1px;
++  border: 1px solid var(--muxy-border);
++  border-radius: var(--radius);
++  background: var(--muxy-surface);
++}
++
++.photo-segment {
++  flex: 1 1 0;
++  padding: var(--s1) var(--s2);
++  border: none;
++  border-radius: var(--s2);
++  background: transparent;
++  color: var(--muxy-foreground-muted);
++  font-size: var(--font-footnote);
++  cursor: pointer;
++}
++
++.photo-segment:hover {
++  background: var(--muxy-hover);
++  color: var(--muxy-foreground);
++}
++
++.photo-segment-active {
++  background: var(--muxy-background);
++  color: var(--muxy-accent);
++}
++
++.photo-footer {
++  display: flex;
++  flex: 0 0 auto;
++  flex-direction: column;
++  gap: var(--s3);
++  padding: var(--s4) var(--s5);
++  border-top: 1px solid var(--muxy-border);
++}
++
++.photo-info {
++  display: flex;
++  flex-wrap: wrap;
++  gap: var(--s3);
++  color: var(--muxy-foreground-muted);
++  font-size: var(--font-footnote);
++}
++
++.photo-info-item {
++  font-family: "SF Mono", Menlo, monospace;
++}
++
++.photo-info-note {
++  color: var(--muxy-accent);
++}
++
++.photo-export {
++  display: flex;
++  flex-direction: column;
++  gap: var(--s2);
++}
++
++.photo-actions {
++  display: flex;
++  gap: var(--s2);
++}
++
++.photo-history {
++  display: flex;
++  align-items: center;
++  gap: var(--s2);
++}
++
++.photo-history .photo-button-wide {
++  flex: 1 1 auto;
++  width: auto;
++}
++
++@media (prefers-reduced-motion: no-preference) {
++  .photo-tool,
++  .photo-button,
++  .photo-chip {
++    transition: background-color 90ms ease, color 90ms ease, border-color 90ms ease;
++  }
++}
+diff --git a/extensions/files/tests/photo-math.test.mjs b/extensions/files/tests/photo-math.test.mjs
+new file mode 100644
+index 0000000..532eb41
+--- /dev/null
++++ b/extensions/files/tests/photo-math.test.mjs
+@@ -0,0 +1,131 @@
++import assert from "node:assert/strict";
++import test from "node:test";
++
++import {
++  build_tone_luts,
++  clamp_rect,
++  copy_path_candidate,
++  fit_aspect,
++  inscribed_size,
++  normalize_angle,
++  replace_ext,
++  resize_dims,
++  rotated_size,
++  scale_dims,
++} from "../src/lib/photo-math.js";
++
++test("angles wrap into (-180, 180]", () => {
++  assert.equal(normalize_angle(0), 0);
++  assert.equal(normalize_angle(360), 0);
++  assert.equal(normalize_angle(190), -170);
++  assert.equal(normalize_angle(-190), 170);
++  assert.equal(normalize_angle(180), 180);
++  assert.equal(normalize_angle(0.5), 0.5);
++});
++
++test("a quarter turn swaps the bounding box", () => {
++  const size = rotated_size(400, 200, 90);
++  assert.equal(Math.round(size.width), 200);
++  assert.equal(Math.round(size.height), 400);
++});
++
++test("an arbitrary angle grows the bounding box", () => {
++  const size = rotated_size(100, 100, 45);
++  assert.ok(size.width > 141 && size.width < 142);
++  assert.ok(size.height > 141 && size.height < 142);
++});
++
++test("trimming a square tilted 45 degrees keeps the inscribed square", () => {
++  const inside = inscribed_size(100, 100, 45);
++  assert.ok(Math.abs(inside.width - 100 / Math.SQRT2) < 0.001);
++  assert.ok(Math.abs(inside.height - 100 / Math.SQRT2) < 0.001);
++});
++
++test("trimming is a no-op at 0 and a swap at 90 degrees", () => {
++  assert.deepEqual(inscribed_size(300, 200, 0), { width: 300, height: 200 });
++  assert.deepEqual(inscribed_size(300, 200, 90), { width: 200, height: 300 });
++});
++
++test("a trimmed rectangle always fits the rotated bounds", () => {
++  for (const angle of [3, 12.5, 33, 47, 61, 89]) {
++    const bounds = rotated_size(1600, 900, angle);
++    const inside = inscribed_size(1600, 900, angle);
++    assert.ok(inside.width <= bounds.width + 1e-6, `width at ${angle}`);
++    assert.ok(inside.height <= bounds.height + 1e-6, `height at ${angle}`);
++    assert.ok(inside.width > 0 && inside.height > 0, `positive at ${angle}`);
++  }
++});
++
++test("crop rectangles stay inside their bounds", () => {
++  const rect = clamp_rect({ x: -5, y: 40, width: 120, height: 50 }, { width: 100, height: 60 });
++  assert.deepEqual(rect, { x: 0, y: 10, width: 100, height: 50 });
++});
++
++test("aspect ratios shrink the crop and keep it centred", () => {
++  const rect = fit_aspect({ x: 0, y: 0, width: 100, height: 100 }, 1, { width: 100, height: 100 });
++  assert.deepEqual(rect, { x: 0, y: 0, width: 100, height: 100 });
++
++  const wide = fit_aspect({ x: 0, y: 0, width: 100, height: 100 }, 2, { width: 100, height: 100 });
++  assert.equal(wide.width, 100);
++  assert.equal(wide.height, 50);
++  assert.equal(wide.y, 25);
++});
++
++test("the aspect lock follows whichever dimension was typed", () => {
++  const byWidth = resize_dims({
++    width: 800,
++    height: 600,
++    sourceWidth: 1600,
++    sourceHeight: 1200,
++    lock: true,
++    edited: "width",
++  });
++  assert.deepEqual(byWidth, { width: 800, height: 600 });
++
++  const byHeight = resize_dims({
++    width: 800,
++    height: 300,
++    sourceWidth: 1600,
++    sourceHeight: 1200,
++    lock: true,
++    edited: "height",
++  });
++  assert.deepEqual(byHeight, { width: 400, height: 300 });
++
++  const free = resize_dims({
++    width: 999,
++    height: 111,
++    sourceWidth: 1600,
++    sourceHeight: 1200,
++    lock: false,
++    edited: "width",
++  });
++  assert.deepEqual(free, { width: 999, height: 111 });
++});
++
++test("percentage scaling rounds to whole pixels", () => {
++  assert.deepEqual(scale_dims(1000, 667, 50), { width: 500, height: 334 });
++  assert.deepEqual(scale_dims(10, 10, 1), { width: 1, height: 1 });
++});
++
++test("neutral adjustments produce an identity tone curve", () => {
++  const luts = build_tone_luts({ exposure: 0, brightness: 0, contrast: 0, gamma: 1, temperature: 0, tint: 0 });
++  for (const value of [0, 1, 64, 127, 200, 255]) {
++    assert.equal(luts.r[value], value);
++    assert.equal(luts.g[value], value);
++    assert.equal(luts.b[value], value);
++  }
++});
++
++test("warming the image lifts red and drops blue", () => {
++  const luts = build_tone_luts({ temperature: 50 });
++  assert.ok(luts.r[128] > 128);
++  assert.ok(luts.b[128] < 128);
++});
++
++test("copies get a suffixed name and honour the export format", () => {
++  assert.equal(copy_path_candidate("photos/cat.png", ".png"), "photos/cat-edited.png");
++  assert.equal(copy_path_candidate("photos/cat.png", ".jpg", 3), "photos/cat-edited-3.jpg");
++  assert.equal(copy_path_candidate("cat.jpeg", ".webp"), "cat-edited.webp");
++  assert.equal(replace_ext("photos/cat.png", ".jpg"), "photos/cat.jpg");
++});
+diff --git a/extensions/files/tests/photo-state.test.mjs b/extensions/files/tests/photo-state.test.mjs
+new file mode 100644
+index 0000000..5d7e73a
+--- /dev/null
++++ b/extensions/files/tests/photo-state.test.mjs
+@@ -0,0 +1,58 @@
++import assert from "node:assert/strict";
++import test from "node:test";
++
++import {
++  adjust_is_neutral,
++  crop_is_full,
++  initial_state,
++  neutral_adjust,
++  state_is_clean,
++} from "../src/photo/state.js";
++
++test("a freshly opened image counts as unedited", () => {
++  const state = initial_state(1200, 800);
++  state.crop = { x: 0, y: 0, width: 1, height: 1 };
++  assert.equal(state_is_clean(state, { width: 1200, height: 800 }), true);
++});
++
++test("every kind of edit marks the image dirty", () => {
++  const base = () => {
++    const state = initial_state(1200, 800);
++    state.crop = { x: 0, y: 0, width: 1, height: 1 };
++    return state;
++  };
++  const size = { width: 1200, height: 800 };
++
++  const rotated = base();
++  rotated.angle = 0.4;
++  assert.equal(state_is_clean(rotated, size), false);
++
++  const mirrored = base();
++  mirrored.flipH = true;
++  assert.equal(state_is_clean(mirrored, size), false);
++
++  const cropped = base();
++  cropped.crop = { x: 0.1, y: 0, width: 0.8, height: 1 };
++  assert.equal(state_is_clean(cropped, { width: 960, height: 800 }), false);
++
++  const resized = base();
++  resized.output.width = 600;
++  assert.equal(state_is_clean(resized, size), false);
++
++  const graded = base();
++  graded.adjust.contrast = 12;
++  assert.equal(state_is_clean(graded, size), false);
++});
++
++test("crop_is_full tolerates float drift but not real crops", () => {
++  assert.equal(crop_is_full(null), true);
++  assert.equal(crop_is_full({ x: 0.0001, y: 0, width: 0.9999, height: 1 }), true);
++  assert.equal(crop_is_full({ x: 0, y: 0, width: 0.9, height: 1 }), false);
++});
++
++test("neutral adjustments round-trip", () => {
++  const adjust = neutral_adjust();
++  assert.equal(adjust_is_neutral(adjust), true);
++  adjust.grayscale = true;
++  assert.equal(adjust_is_neutral(adjust), false);
++});
+-- 
+2.43.0
+
