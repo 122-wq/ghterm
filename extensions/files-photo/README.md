@@ -30,6 +30,10 @@ pick **Edit Image…**, or run **Photo: Edit Image…** from the command palette
 | **Resize** | Width/height in pixels with an aspect lock, percentage scaling, 25/50/75/100 % presets and "fit longest side to 512/1024/1920/2560". Downscaling runs in halving steps so big reductions stay smooth. |
 | **Color** | Exposure, brightness, contrast, saturation, vibrance, temperature, tint, hue, gamma and sharpen, plus black & white and invert. Click a slider's label to reset it. |
 
+Every edit is undoable — `⌘Z` / `⇧⌘Z`, or the arrows in the sidebar footer. A
+whole slider drag counts as one step, and undoing back to the start clears the
+tab's unsaved marker.
+
 Save writes back over the original (after one confirmation) or, with **Save a
 copy**, next to it as `name-edited.png`. The export format can stay as the
 original or be switched to PNG / JPEG / WebP with a quality slider.
@@ -48,6 +52,7 @@ resolution one.
 | `[` / `]` | Rotate by one degree |
 | `H` / `V` | Mirror horizontally / vertically |
 | `+` / `-` / `0` | Zoom in / out / fit |
+| `⌘Z` / `⇧⌘Z` | Undo / redo |
 | `⌘S` | Save |
 
 ### How images are written
