@@ -1747,6 +1747,17 @@ textarea {
   gap: var(--s2);
 }
 
+.photo-history {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+}
+
+.photo-history .photo-button-wide {
+  flex: 1 1 auto;
+  width: auto;
+}
+
 @media (prefers-reduced-motion: no-preference) {
   .photo-tool,
   .photo-button,

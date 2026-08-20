@@ -91,3 +91,17 @@ export function CopyFileIcon() {
 export function CheckIcon() {
   return icon_svg([{ d: "M20 6 9 17l-5-5" }]);
 }
+
+export function UndoIcon() {
+  return icon_svg([
+    { d: "M3 7v6h6" },
+    { d: "M3.5 13a8 8 0 1 1 2 6" },
+  ]);
+}
+
+export function RedoIcon() {
+  return icon_svg([
+    { d: "M21 7v6h-6" },
+    { d: "M20.5 13a8 8 0 1 0-2 6" },
+  ]);
+}

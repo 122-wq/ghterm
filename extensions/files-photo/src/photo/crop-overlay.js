@@ -23,10 +23,11 @@ function opposite(handle) {
  * straightening and window resizes.
  */
 export class CropOverlay {
-  constructor({ parent, onChange, onCommit, onApply }) {
+  constructor({ parent, onChange, onCommit, onApply, onBegin }) {
     this.onChange = onChange;
     this.onCommit = onCommit;
     this.onApply = onApply;
+    this.onBegin = onBegin;
     this.rect = { x: 0, y: 0, width: 1, height: 1 };
     this.aspect = null;
     this.drag = null;
@@ -114,6 +115,7 @@ export class CropOverlay {
     const inside = target === this.box || Boolean(target?.closest(".photo-crop-grid"));
     const size = this.size();
     const point = this.pointOf(event, size);
+    if (handle || inside) this.onBegin?.();
 
     if (handle) {
       this.drag = { kind: "resize", handle, size };
@@ -240,6 +242,7 @@ export class CropOverlay {
     const step = (event.shiftKey ? 10 : 1) / Math.max(1, this.size().width);
     const stepY = (event.shiftKey ? 10 : 1) / Math.max(1, this.size().height);
     let next = null;
+    if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key)) this.onBegin?.();
     if (event.key === "ArrowLeft") next = { ...this.rect, x: this.rect.x - step };
     else if (event.key === "ArrowRight") next = { ...this.rect, x: this.rect.x + step };
     else if (event.key === "ArrowUp") next = { ...this.rect, y: this.rect.y - stepY };

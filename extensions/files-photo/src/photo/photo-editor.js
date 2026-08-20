@@ -24,15 +24,18 @@ import {
   CropIcon,
   FlipHorizontalIcon,
   FlipVerticalIcon,
+  RedoIcon,
   ResetIcon,
   ResizeIcon,
   RotateLeftIcon,
   RotateRightIcon,
   TrimIcon,
+  UndoIcon,
 } from "@/photo/icons";
 import { SaveIcon } from "@/editor/icons";
 
 const PREVIEW_MAX = 2200;
+const HISTORY_LIMIT = 60;
 const ZOOM_STEPS = [0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4];
 const ASPECTS = [
   { label: "Free", value: null },
@@ -73,6 +76,9 @@ export class PhotoEditor {
     this.lastWriteAt = 0;
     this.frame = 0;
     this.fields = {};
+    this.undoStack = [];
+    this.redoStack = [];
+    this.snapshotPending = false;
 
     this.stage = h("div", { class: "photo-stage" });
     this.holder = h("div", { class: "photo-holder" });
@@ -127,6 +133,7 @@ export class PhotoEditor {
       onChange: (rect) => this.onCropDrag(rect),
       onCommit: () => this.commitCrop(),
       onApply: () => this.applyCrop(),
+      onBegin: () => this.snapshot(),
     });
 
     this.renderToolbar();
@@ -138,6 +145,69 @@ export class PhotoEditor {
   fail(message) {
     this.status.textContent = message;
     this.status.classList.add("photo-status-error");
+  }
+
+  // ----------------------------------------------------------------- history
+
+  cloneState() {
+    return JSON.parse(JSON.stringify(this.state));
+  }
+
+  /**
+   * Remember the state as it is *before* the edit that is about to happen.
+   * Calls that land in the same task collapse into one entry, so a button that
+   * changes two things is still a single undo step; a slider drag pushes once
+   * from its `onBegin` rather than once per frame.
+   */
+  snapshot() {
+    if (!this.state || this.snapshotPending) return;
+    this.snapshotPending = true;
+    queueMicrotask(() => {
+      this.snapshotPending = false;
+    });
+    this.undoStack.push(this.cloneState());
+    if (this.undoStack.length > HISTORY_LIMIT) this.undoStack.shift();
+    this.redoStack.length = 0;
+    this.updateHistoryButtons();
+  }
+
+  undo() {
+    if (!this.undoStack.length) return;
+    this.redoStack.push(this.cloneState());
+    this.restore(this.undoStack.pop());
+  }
+
+  redo() {
+    if (!this.redoStack.length) return;
+    this.undoStack.push(this.cloneState());
+    this.restore(this.redoStack.pop());
+  }
+
+  restore(state) {
+    this.state = state;
+    this.cropApplied = false;
+    this.overlay?.setAspect(this.resolvedAspect());
+    this.syncDirty();
+    this.renderPanel();
+    this.updateHistoryButtons();
+    this.scheduleRender();
+  }
+
+  clearHistory() {
+    this.undoStack = [];
+    this.redoStack = [];
+    this.updateHistoryButtons();
+  }
+
+  updateHistoryButtons() {
+    if (this.undoButton) this.undoButton.disabled = this.undoStack.length === 0;
+    if (this.redoButton) this.redoButton.disabled = this.redoStack.length === 0;
+  }
+
+  resolvedAspect() {
+    const value = this.state?.aspect;
+    if (value === "original") return this.image.naturalWidth / this.image.naturalHeight;
+    return typeof value === "number" && value > 0 ? value : null;
   }
 
   // ---------------------------------------------------------------- geometry
@@ -297,6 +367,7 @@ export class PhotoEditor {
   }
 
   setAspect(value) {
+    this.snapshot();
     const aspect = value === "original" ? this.image.naturalWidth / this.image.naturalHeight : value;
     this.state.aspect = value;
     this.overlay?.setAspect(aspect);
@@ -328,6 +399,7 @@ export class PhotoEditor {
 
   // Crop away the transparent wedges an arbitrary rotation leaves behind.
   trimEdges() {
+    this.snapshot();
     const bounds = this.stageBounds();
     const inside = inscribed_size(this.image.naturalWidth, this.image.naturalHeight, this.state.angle);
     const width = clamp(inside.width / bounds.width, 0.02, 1);
@@ -336,6 +408,7 @@ export class PhotoEditor {
   }
 
   setOutput(value, edited) {
+    this.snapshot();
     const size = this.cropSize();
     const next = resize_dims({
       width: edited === "width" ? value : this.state.output.width,
@@ -353,6 +426,7 @@ export class PhotoEditor {
   }
 
   setOutputPercent(percent) {
+    this.snapshot();
     const size = this.cropSize();
     const next = scale_dims(size.width, size.height, percent);
     this.update((state) => {
@@ -369,12 +443,14 @@ export class PhotoEditor {
   }
 
   resetAdjust() {
+    this.snapshot();
     this.update((state) => {
       state.adjust = neutral_adjust();
     }, { rebuild: true });
   }
 
   resetAll() {
+    this.snapshot();
     this.update((state) => {
       state.angle = 0;
       state.flipH = false;
@@ -450,6 +526,8 @@ export class PhotoEditor {
       suffix: "px",
       onCommit: (value) => this.setCropSize(value, "height"),
     });
+    // The number fields snapshot through setCropSize; the angle and colour
+    // sliders need the explicit hook because they fire per frame.
 
     return [
       section(
@@ -497,6 +575,7 @@ export class PhotoEditor {
   }
 
   swapAspect() {
+    this.snapshot();
     const value = this.state.aspect;
     if (value === null) return;
     if (value === "original") {
@@ -507,6 +586,7 @@ export class PhotoEditor {
   }
 
   setCropSize(value, edited) {
+    this.snapshot();
     const bounds = this.stageBounds();
     const crop = { ...this.state.crop };
     if (edited === "width") {
@@ -530,6 +610,7 @@ export class PhotoEditor {
       step: 0.1,
       neutral: 0,
       suffix: "°",
+      onBegin: () => this.snapshot(),
       onInput: (value) => this.setAngle(value),
     });
 
@@ -572,12 +653,14 @@ export class PhotoEditor {
   }
 
   nudgeAngle(delta) {
+    this.snapshot();
     const next = normalize_angle(Math.round((this.state.angle + delta) * 10) / 10);
     this.setAngle(next);
     this.fields.angle?.setValue?.(next);
   }
 
   flip(key) {
+    this.snapshot();
     this.update((state) => {
       state[key] = !state[key];
     }, { rebuild: true });
@@ -602,6 +685,7 @@ export class PhotoEditor {
       label: "Keep aspect ratio",
       checked: this.state.output.lock,
       onChange: (checked) => {
+        this.snapshot();
         this.state.output.lock = checked;
       },
     });
@@ -650,6 +734,7 @@ export class PhotoEditor {
   }
 
   fitLongest(longest) {
+    this.snapshot();
     const size = this.cropSize();
     const factor = longest / Math.max(size.width, size.height);
     this.setOutputPercent(Math.round(factor * 100 * 100) / 100);
@@ -681,6 +766,7 @@ export class PhotoEditor {
             step: item.step,
             neutral: item.neutral ?? 0,
             suffix: item.suffix ?? "",
+            onBegin: () => this.snapshot(),
             onInput: (value) => this.setAdjust(item.key, value),
           }),
         ),
@@ -690,12 +776,18 @@ export class PhotoEditor {
         toggle({
           label: "Black & white",
           checked: this.state.adjust.grayscale,
-          onChange: (checked) => this.setAdjust("grayscale", checked),
+          onChange: (checked) => {
+            this.snapshot();
+            this.setAdjust("grayscale", checked);
+          },
         }),
         toggle({
           label: "Invert",
           checked: this.state.adjust.invert,
-          onChange: (checked) => this.setAdjust("invert", checked),
+          onChange: (checked) => {
+            this.snapshot();
+            this.setAdjust("invert", checked);
+          },
         }),
         row(tool_button("Reset color", ResetIcon(), () => this.resetAdjust(), { wide: true })),
       ),
@@ -707,6 +799,8 @@ export class PhotoEditor {
     this.qualityRow = h("div", { class: "photo-quality" });
     this.saveButton = tool_button("Save", SaveIcon(), () => void this.save(), { wide: true });
     this.copyButton = tool_button("Save a copy", CopyFileIcon(), () => void this.save({ copy: true }), { wide: true });
+    this.undoButton = tool_button("Undo", UndoIcon(), () => this.undo(), { iconOnly: true, tooltip: "Undo (⌘Z)" });
+    this.redoButton = tool_button("Redo", RedoIcon(), () => this.redo(), { iconOnly: true, tooltip: "Redo (⇧⌘Z)" });
 
     this.footer.replaceChildren(
       this.info,
@@ -730,8 +824,15 @@ export class PhotoEditor {
         this.qualityRow,
       ),
       h("div", { class: "photo-actions" }, this.saveButton, this.copyButton),
-      row(tool_button("Reset all edits", ResetIcon(), () => this.resetAll(), { wide: true })),
+      h(
+        "div",
+        { class: "photo-history" },
+        this.undoButton,
+        this.redoButton,
+        tool_button("Reset all edits", ResetIcon(), () => this.resetAll(), { wide: true }),
+      ),
     );
+    this.updateHistoryButtons();
 
     if (is_lossy_mime(this.exportMime())) {
       this.qualityRow.replaceChildren(
@@ -865,6 +966,7 @@ export class PhotoEditor {
       this.state = initial_state(image.naturalWidth, image.naturalHeight);
       this.state.crop = { ...FULL_CROP };
       this.overlay?.setAspect(null);
+      this.clearHistory();
       this.syncDirty();
       this.renderPanel();
       this.renderFooter();
@@ -895,9 +997,21 @@ export class PhotoEditor {
 
   handleKey(event) {
     if (this.disposed || !this.image) return;
-    if (event.metaKey || event.ctrlKey || event.altKey) return;
     const target = event.target;
-    if (target instanceof HTMLElement && target.closest("input, textarea, select")) return;
+    // Text fields keep their own native undo; a focused slider is not one.
+    const field = target instanceof HTMLElement ? target.closest("input, textarea, select") : null;
+    const isSlider = field instanceof HTMLInputElement && field.type === "range";
+    if (field && !isSlider) return;
+
+    if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "z") {
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.shiftKey) this.redo();
+      else this.undo();
+      return;
+    }
+    if (event.metaKey || event.ctrlKey || event.altKey) return;
+    if (isSlider) return; // Arrow keys belong to the slider itself.
     const key = event.key.toLowerCase();
     if (event.key === "Enter" && this.tool === "crop") this.applyCrop();
     else if (key === "[") this.nudgeAngle(-1);

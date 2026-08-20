@@ -64,7 +64,7 @@ export function segmented(items, value, onSelect) {
  * accepts values typed to the same precision as the slider step, and a
  * double-click on the label snaps back to the neutral value.
  */
-export function slider({ label, value, min, max, step = 1, neutral = 0, suffix = "", onInput, onCommit }) {
+export function slider({ label, value, min, max, step = 1, neutral = 0, suffix = "", onInput, onCommit, onBegin }) {
   const range = h("input", {
     type: "range",
     class: "photo-slider",
@@ -84,6 +84,18 @@ export function slider({ label, value, min, max, step = 1, neutral = 0, suffix =
     "aria-label": `${label} value`,
   });
 
+  // `onBegin` fires once per interaction (a whole drag, not every frame) so the
+  // undo history gets one entry per gesture.
+  let interacting = false;
+  const begin = () => {
+    if (interacting) return;
+    interacting = true;
+    onBegin?.();
+  };
+  const end = () => {
+    interacting = false;
+  };
+
   const push = (next, commit) => {
     const clamped = Math.min(max, Math.max(min, Number(next)));
     if (Number.isNaN(clamped)) return;
@@ -93,9 +105,30 @@ export function slider({ label, value, min, max, step = 1, neutral = 0, suffix =
     if (commit) onCommit?.(clamped);
   };
 
-  range.addEventListener("input", () => push(range.value, false));
-  range.addEventListener("change", () => push(range.value, true));
-  number.addEventListener("change", () => push(number.value, true));
+  const VALUE_KEYS = ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End"];
+  range.addEventListener("pointerdown", begin);
+  range.addEventListener("keydown", (event) => {
+    // Only keys that actually move the slider start an edit — ⌘Z on a focused
+    // slider is an undo, not the beginning of a new one.
+    if (event.metaKey || event.ctrlKey || event.altKey) return;
+    if (VALUE_KEYS.includes(event.key)) begin();
+  });
+  range.addEventListener("pointerup", end);
+  range.addEventListener("keyup", end);
+  range.addEventListener("blur", end);
+  range.addEventListener("input", () => {
+    begin();
+    push(range.value, false);
+  });
+  range.addEventListener("change", () => {
+    push(range.value, true);
+    end();
+  });
+  number.addEventListener("change", () => {
+    begin();
+    push(number.value, true);
+    end();
+  });
 
   const labelNode = h(
     "button",
@@ -103,7 +136,11 @@ export function slider({ label, value, min, max, step = 1, neutral = 0, suffix =
       type: "button",
       class: "photo-slider-label",
       title: `${label} — click to reset`,
-      onClick: () => push(neutral, true),
+      onClick: () => {
+        begin();
+        push(neutral, true);
+        end();
+      },
     },
     label,
   );
@@ -122,7 +159,7 @@ export function slider({ label, value, min, max, step = 1, neutral = 0, suffix =
   return control;
 }
 
-export function number_field({ label, value, min = 1, max = 100000, step = 1, suffix = "", onCommit }) {
+export function number_field({ label, value, min = 1, max = 100000, step = 1, suffix = "", onCommit, onBegin }) {
   const input = h("input", {
     type: "number",
     class: "photo-number",
@@ -132,11 +169,15 @@ export function number_field({ label, value, min = 1, max = 100000, step = 1, su
     value: String(value),
     "aria-label": label,
   });
-  input.addEventListener("change", () => onCommit?.(Number(input.value)));
+  const commit = () => {
+    onBegin?.();
+    onCommit?.(Number(input.value));
+  };
+  input.addEventListener("change", commit);
   input.addEventListener("keydown", (event) => {
     if (event.key === "Enter") {
       event.preventDefault();
-      onCommit?.(Number(input.value));
+      commit();
     }
   });
 
