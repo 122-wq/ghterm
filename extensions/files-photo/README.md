@@ -25,7 +25,7 @@ pick **Edit Image…**, or run **Photo: Edit Image…** from the command palette
 
 | Tool | What it does |
 | --- | --- |
-| **Crop** | Drag a new rectangle anywhere on the picture or pull the eight handles. Free-form or locked to 1:1, 4:3, 3:2, 16:9 or the original ratio, with a portrait/landscape swap. Exact width/height fields, rule-of-thirds guides, arrow-key nudging. |
+| **Crop** | Drag a new rectangle anywhere on the picture or pull the eight handles. `Enter` (or a double-click, or **Apply crop**) shows the cropped result; **Save** writes it out. Free-form or locked to 1:1, 4:3, 3:2, 16:9 or the original ratio, with a portrait/landscape swap. Exact width/height fields, rule-of-thirds guides, arrow-key nudging. |
 | **Rotate** | **Any angle, not just quarter turns** — a −180°…180° slider at 0.1° steps, a typed value, ±0.1°/±1° buttons and 90° quick turns. Mirror horizontally or vertically. *Trim edges* crops to the largest rectangle that has no empty corners after a tilt. |
 | **Resize** | Width/height in pixels with an aspect lock, percentage scaling, 25/50/75/100 % presets and "fit longest side to 512/1024/1920/2560". Downscaling runs in halving steps so big reductions stay smooth. |
 | **Color** | Exposure, brightness, contrast, saturation, vibrance, temperature, tint, hue, gamma and sharpen, plus black & white and invert. Click a slider's label to reset it. |
@@ -44,6 +44,7 @@ resolution one.
 | Key | Action |
 | --- | --- |
 | `C` / `R` / `S` / `A` | Crop / Rotate / Resize / Color tool |
+| `Enter` | Apply the crop (preview the result) |
 | `[` / `]` | Rotate by one degree |
 | `H` / `V` | Mirror horizontally / vertically |
 | `+` / `-` / `0` | Zoom in / out / fit |

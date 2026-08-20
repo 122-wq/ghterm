@@ -87,3 +87,7 @@ export function CopyFileIcon() {
     { d: "M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1" },
   ]);
 }
+
+export function CheckIcon() {
+  return icon_svg([{ d: "M20 6 9 17l-5-5" }]);
+}

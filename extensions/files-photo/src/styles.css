@@ -1548,6 +1548,17 @@ textarea {
   width: 100%;
 }
 
+.photo-button-primary {
+  border-color: var(--muxy-accent);
+  background: var(--muxy-accent);
+  color: var(--muxy-background);
+}
+
+.photo-button-primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--muxy-accent) 85%, var(--muxy-foreground));
+  color: var(--muxy-background);
+}
+
 .photo-chips {
   display: flex;
   flex-wrap: wrap;

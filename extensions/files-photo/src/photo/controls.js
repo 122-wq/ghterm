@@ -21,7 +21,12 @@ export function tool_button(label, icon, onClick, opts = {}) {
     "button",
     {
       type: "button",
-      class: cls("photo-button", opts.active && "photo-button-active", opts.wide && "photo-button-wide"),
+      class: cls(
+        "photo-button",
+        opts.active && "photo-button-active",
+        opts.wide && "photo-button-wide",
+        opts.primary && "photo-button-primary",
+      ),
       title: opts.tooltip ?? label,
       "aria-label": opts.tooltip ?? label,
       "aria-pressed": opts.active === undefined ? null : String(Boolean(opts.active)),

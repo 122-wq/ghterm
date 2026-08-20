@@ -23,9 +23,10 @@ function opposite(handle) {
  * straightening and window resizes.
  */
 export class CropOverlay {
-  constructor({ parent, onChange, onCommit }) {
+  constructor({ parent, onChange, onCommit, onApply }) {
     this.onChange = onChange;
     this.onCommit = onCommit;
+    this.onApply = onApply;
     this.rect = { x: 0, y: 0, width: 1, height: 1 };
     this.aspect = null;
     this.drag = null;
@@ -51,6 +52,8 @@ export class CropOverlay {
     this.root.addEventListener("pointerup", this.onPointerUp);
     this.root.addEventListener("pointercancel", this.onPointerUp);
     this.box.addEventListener("keydown", this.onKeyDown);
+    this.onDoubleClick = () => this.onApply?.();
+    this.box.addEventListener("dblclick", this.onDoubleClick);
   }
 
   setFrame(frame) {
@@ -81,6 +84,16 @@ export class CropOverlay {
     this.box.style.height = `${height * 100}%`;
   }
 
+  isFull() {
+    const epsilon = 0.001;
+    return (
+      this.rect.x < epsilon &&
+      this.rect.y < epsilon &&
+      this.rect.width > 1 - epsilon &&
+      this.rect.height > 1 - epsilon
+    );
+  }
+
   size() {
     const bounds = this.root.getBoundingClientRect();
     return { width: Math.max(1, bounds.width), height: Math.max(1, bounds.height) };
@@ -104,6 +117,12 @@ export class CropOverlay {
 
     if (handle) {
       this.drag = { kind: "resize", handle, size };
+    } else if (inside && this.isFull()) {
+      // Nothing is cropped yet, so the whole picture is "inside" the rectangle.
+      // Dragging there has to draw a new crop — moving a full-size rectangle
+      // could not go anywhere anyway.
+      this.drag = { kind: "draw", origin: point, size };
+      this.rect = { x: point.x, y: point.y, width: MIN_FRACTION, height: MIN_FRACTION };
     } else if (inside) {
       this.drag = { kind: "move", size, offsetX: point.x - this.rect.x, offsetY: point.y - this.rect.y };
     } else {
@@ -213,6 +232,11 @@ export class CropOverlay {
   }
 
   handleKey(event) {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      this.onApply?.();
+      return;
+    }
     const step = (event.shiftKey ? 10 : 1) / Math.max(1, this.size().width);
     const stepY = (event.shiftKey ? 10 : 1) / Math.max(1, this.size().height);
     let next = null;
@@ -234,6 +258,7 @@ export class CropOverlay {
     this.root.removeEventListener("pointerup", this.onPointerUp);
     this.root.removeEventListener("pointercancel", this.onPointerUp);
     this.box.removeEventListener("keydown", this.onKeyDown);
+    this.box.removeEventListener("dblclick", this.onDoubleClick);
     this.root.remove();
   }
 }

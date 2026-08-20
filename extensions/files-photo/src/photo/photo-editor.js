@@ -18,6 +18,7 @@ import { CropOverlay } from "@/photo/crop-overlay";
 import { initial_state, neutral_adjust, state_is_clean } from "@/photo/state";
 import { number_field, row, section, segmented, slider, toggle, tool_button } from "@/photo/controls";
 import {
+  CheckIcon,
   ColorIcon,
   CopyFileIcon,
   CropIcon,
@@ -62,6 +63,7 @@ export class PhotoEditor {
     this.preview = null;
     this.state = null;
     this.tool = "crop";
+    this.cropApplied = false;
     this.zoom = 0; // 0 == fit to the stage
     this.quality = 92;
     this.format = "original";
@@ -86,8 +88,10 @@ export class PhotoEditor {
     this.onResize = () => this.scheduleRender();
     window.addEventListener("resize", this.onResize);
 
+    // On window, not the root: the shortcuts have to work even when focus sits
+    // on the tab body rather than inside the crop rectangle.
     this.onKeyDown = (event) => this.handleKey(event);
-    this.root.addEventListener("keydown", this.onKeyDown);
+    window.addEventListener("keydown", this.onKeyDown);
 
     void this.load();
   }
@@ -122,6 +126,7 @@ export class PhotoEditor {
       parent: this.holder,
       onChange: (rect) => this.onCropDrag(rect),
       onCommit: () => this.commitCrop(),
+      onApply: () => this.applyCrop(),
     });
 
     this.renderToolbar();
@@ -152,7 +157,26 @@ export class PhotoEditor {
   }
 
   showsCrop() {
-    return this.tool === "crop" || this.tool === "rotate";
+    if (this.tool === "rotate") return true;
+    return this.tool === "crop" && !this.cropApplied;
+  }
+
+  // Enter / double-click / the Apply button: stop drawing the rectangle and
+  // show the cropped result. The crop itself already lives in the state — this
+  // only switches what the stage previews.
+  applyCrop() {
+    if (this.cropApplied) return;
+    this.cropApplied = true;
+    this.renderPanel();
+    this.scheduleRender();
+  }
+
+  editCrop() {
+    if (!this.cropApplied) return;
+    this.cropApplied = false;
+    this.renderPanel();
+    this.scheduleRender();
+    requestAnimationFrame(() => this.focus());
   }
 
   contentSize() {
@@ -265,6 +289,7 @@ export class PhotoEditor {
   }
 
   setCrop(rect) {
+    this.cropApplied = false;
     this.update((state) => {
       state.crop = rect;
       this.syncOutput();
@@ -395,6 +420,7 @@ export class PhotoEditor {
 
   setTool(tool) {
     if (this.tool === tool) return;
+    if (tool === "crop") this.cropApplied = false;
     this.tool = tool;
     this.renderToolbar();
     this.renderPanel();
@@ -454,9 +480,18 @@ export class PhotoEditor {
       section(
         "",
         row(
-          tool_button("Reset crop", ResetIcon(), () => this.setCrop({ ...FULL_CROP }), { wide: true }),
+          this.cropApplied
+            ? tool_button("Adjust crop", CropIcon(), () => this.editCrop(), { wide: true })
+            : tool_button("Apply crop  ⏎", CheckIcon(), () => this.applyCrop(), { wide: true, primary: true }),
         ),
-        h("p", { class: "photo-hint" }, "Drag inside the picture to draw a new crop, or drag the handles. Arrow keys nudge it."),
+        row(tool_button("Reset crop", ResetIcon(), () => this.setCrop({ ...FULL_CROP }), { wide: true })),
+        h(
+          "p",
+          { class: "photo-hint" },
+          this.cropApplied
+            ? "Cropped. Save writes this out — or keep going with Resize and Color."
+            : "Drag inside the picture to draw a crop, or drag the handles; arrow keys nudge it. Press Enter (or double-click) to apply, then Save.",
+        ),
       ),
     ];
   }
@@ -859,11 +894,13 @@ export class PhotoEditor {
   }
 
   handleKey(event) {
+    if (this.disposed || !this.image) return;
     if (event.metaKey || event.ctrlKey || event.altKey) return;
     const target = event.target;
     if (target instanceof HTMLElement && target.closest("input, textarea, select")) return;
     const key = event.key.toLowerCase();
-    if (key === "[") this.nudgeAngle(-1);
+    if (event.key === "Enter" && this.tool === "crop") this.applyCrop();
+    else if (key === "[") this.nudgeAngle(-1);
     else if (key === "]") this.nudgeAngle(1);
     else if (key === "h") this.flip("flipH");
     else if (key === "v") this.flip("flipV");
@@ -903,7 +940,7 @@ export class PhotoEditor {
     this.disposed = true;
     if (this.frame) cancelAnimationFrame(this.frame);
     window.removeEventListener("resize", this.onResize);
-    this.root?.removeEventListener("keydown", this.onKeyDown);
+    window.removeEventListener("keydown", this.onKeyDown);
     this.overlay?.destroy();
     this.overlay = null;
     this.root?.remove();
